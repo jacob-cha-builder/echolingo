@@ -1,0 +1,194 @@
+package com.jacob.echolingo.speech
+
+import android.content.Context
+import com.jacob.echolingo.data.Settings
+import com.k2fsa.sherpa.onnx.FeatureConfig
+import com.k2fsa.sherpa.onnx.OfflineModelConfig
+import com.k2fsa.sherpa.onnx.OfflineRecognizer
+import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
+import com.k2fsa.sherpa.onnx.OfflineTransducerModelConfig
+import com.k2fsa.sherpa.onnx.SileroVadModelConfig
+import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
+import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
+import com.k2fsa.sherpa.onnx.Vad
+import com.k2fsa.sherpa.onnx.VadModelConfig
+import kotlin.math.sqrt
+
+const val SAMPLE_RATE = 16_000
+const val VAD_WINDOW_SIZE = 512
+
+data class Transcript(val text: String)
+
+class SpeechEngine private constructor(private val context: Context) {
+
+    private var recognizerRef: OfflineRecognizer? = null
+    private var loadedSttModel: SttModel? = null
+    private var speakerRef: SpeakerEmbeddingExtractor? = null
+    @Volatile
+    private var closed = false
+
+    private fun getRecognizer(): OfflineRecognizer {
+        check(!closed) { "SpeechEngine has been closed" }
+        val desired = Settings(context).sttModel
+        if (recognizerRef != null && loadedSttModel != desired) {
+            runCatching { recognizerRef?.release() }
+            recognizerRef = null
+            loadedSttModel = null
+        }
+        return recognizerRef ?: buildRecognizer(desired).also {
+            recognizerRef = it
+            loadedSttModel = desired
+        }
+    }
+
+    private fun buildRecognizer(model: SttModel): OfflineRecognizer {
+        val modelConfig = when (model) {
+            SttModel.ZIPFORMER_KO -> OfflineModelConfig(
+                transducer = OfflineTransducerModelConfig(
+                    encoder = Models.path(context, Models.ENCODER),
+                    decoder = Models.path(context, Models.DECODER),
+                    joiner = Models.path(context, Models.JOINER),
+                ),
+                tokens = Models.path(context, Models.TOKENS),
+                modelType = "transducer",
+                numThreads = 2,
+            )
+            SttModel.SENSEVOICE -> OfflineModelConfig(
+                senseVoice = OfflineSenseVoiceModelConfig(
+                    model = Models.path(context, Models.SV_MODEL),
+                    language = "auto",
+                    useInverseTextNormalization = true,
+                ),
+                tokens = Models.path(context, Models.SV_TOKENS),
+                numThreads = 2,
+            )
+        }
+        return OfflineRecognizer(
+            config = OfflineRecognizerConfig(
+                featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
+                modelConfig = modelConfig,
+            ),
+        )
+    }
+
+    private fun getSpeaker(): SpeakerEmbeddingExtractor {
+        check(!closed) { "SpeechEngine has been closed" }
+        return speakerRef ?: SpeakerEmbeddingExtractor(
+            config = SpeakerEmbeddingExtractorConfig(
+                model = Models.path(context, Models.SPEAKER),
+                numThreads = 1,
+            ),
+        ).also { speakerRef = it }
+    }
+
+    /** Each audio source needs its own VAD: it is stateful. */
+    fun newVad(): Vad {
+        check(!closed) { "SpeechEngine has been closed" }
+        return Vad(
+            config = VadModelConfig(
+                sileroVadModelConfig = SileroVadModelConfig(
+                    model = Models.path(context, Models.VAD),
+                    threshold = 0.35f,
+                    minSilenceDuration = 0.55f,
+                    minSpeechDuration = 0.25f,
+                    windowSize = VAD_WINDOW_SIZE,
+                    maxSpeechDuration = 15f,
+                ),
+                sampleRate = SAMPLE_RATE,
+                numThreads = 1,
+            ),
+        )
+    }
+
+    @Synchronized
+    fun transcribe(samples: FloatArray): Transcript {
+        if (closed) return Transcript("")
+        val recognizer = getRecognizer()
+        val stream = recognizer.createStream()
+        try {
+            stream.acceptWaveform(samples, SAMPLE_RATE)
+            recognizer.decode(stream)
+            val r = recognizer.getResult(stream)
+            return Transcript(formatTranscript(r.text, r.tokens))
+        } finally {
+            stream.release()
+        }
+    }
+
+    @Synchronized
+    fun embed(samples: FloatArray): FloatArray {
+        if (closed) return FloatArray(0)
+        val speaker = getSpeaker()
+        val stream = speaker.createStream()
+        try {
+            stream.acceptWaveform(samples, SAMPLE_RATE)
+            stream.inputFinished()
+            return if (speaker.isReady(stream)) speaker.compute(stream) else FloatArray(0)
+        } finally {
+            stream.release()
+        }
+    }
+
+    @Synchronized
+    private fun close() {
+        if (closed) return
+        closed = true
+        runCatching { recognizerRef?.release() }
+        recognizerRef = null
+        loadedSttModel = null
+        runCatching { speakerRef?.release() }
+        speakerRef = null
+    }
+
+    companion object {
+        @Volatile
+        private var instance: SpeechEngine? = null
+        private val SPECIAL_TAG_REGEX = Regex("""<\|[^|]+\|>""")
+
+        fun get(context: Context): SpeechEngine = instance ?: synchronized(this) {
+            instance ?: SpeechEngine(context.applicationContext).also { instance = it }
+        }
+
+        /** Explicitly releases native model memory (~100-250 MB) and clears the singleton. */
+        fun shutdown() {
+            val old = synchronized(this) {
+                val cur = instance
+                instance = null
+                cur
+            }
+            old?.close()
+        }
+
+        /**
+         * Preserves Korean word spacing from SentencePiece tokens when sherpa-onnx v2.0.x
+         * strips spaces between CJK characters in `result.text`, and strips SenseVoice tags.
+         */
+        private fun formatTranscript(text: String, tokens: Array<String>): String {
+            val raw = if (tokens.isNotEmpty() && tokens.any { it.contains(' ') || it.contains('\u2581') }) {
+                val joined = tokens.joinToString("")
+                    .replace('\u2581', ' ')
+                if (joined.isNotBlank()) joined else text
+            } else {
+                text
+            }
+            return raw
+                .replace(SPECIAL_TAG_REGEX, " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+        }
+
+        fun cosine(a: FloatArray, b: FloatArray): Float {
+            if (a.size != b.size || a.isEmpty()) return 0f
+            var dot = 0f
+            var na = 0f
+            var nb = 0f
+            for (i in a.indices) {
+                dot += a[i] * b[i]
+                na += a[i] * a[i]
+                nb += b[i] * b[i]
+            }
+            return dot / (sqrt(na) * sqrt(nb) + 1e-9f)
+        }
+    }
+}
