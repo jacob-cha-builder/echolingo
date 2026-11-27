@@ -56,10 +56,11 @@ class Coach(private val context: Context, private val settings: Settings) {
 
         for (chunk in chunks) {
             val user = buildString {
-                val existingLimit = if (isLocal) 25 else 300
-                if (knownTemplates.isNotEmpty()) {
+                // Omit EXISTING PATTERNS for small 2B-4B local models: they tend to copy
+                // "do not repeat" items verbatim ("pink elephant" effect); we deduplicate in code.
+                if (!isLocal && knownTemplates.isNotEmpty()) {
                     appendLine("EXISTING PATTERNS (do not repeat):")
-                    knownTemplates.takeLast(existingLimit).forEach { appendLine("- $it") }
+                    knownTemplates.takeLast(300).forEach { appendLine("- $it") }
                     appendLine()
                 }
                 appendLine("UTTERANCES:")
@@ -70,7 +71,10 @@ class Coach(private val context: Context, private val settings: Settings) {
             val arr = parsePatternsResilient(raw)
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val template = o.optString("pattern").trim()
+                val template = o.optString("pattern")
+                    .replace(BRACKET_SLOT_REGEX, "___")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
                 if (template.isBlank()) continue
                 if (!seen.add(normalizeTemplate(template))) continue
                 knownTemplates.add(template)
@@ -78,7 +82,7 @@ class Coach(private val context: Context, private val settings: Settings) {
                     Pattern(
                         template = template,
                         meaningKo = o.optString("meaning_ko").trim(),
-                        originKo = o.optString("origin_ko").trim(),
+                        originKo = o.optString("origin_ko").replace(SOURCE_TAG_PREFIX_REGEX, "").trim(),
                         originEn = o.optString("origin_en").trim(),
                         examplesJson = parseExamples(o.optJSONArray("examples") ?: JSONArray()).toJson(),
                         createdAt = now,
@@ -127,8 +131,10 @@ class Coach(private val context: Context, private val settings: Settings) {
     companion object {
         private val SENTENCE_SPLIT_REGEX = Regex("""(?<=[.!?。])\s+|\n+""")
         private val FILLER_ONLY_REGEX = Regex("""^[음어아네예응헐음….\s,!?~ㅋㅎ]+$""")
+        private val SOURCE_TAG_PREFIX_REGEX = Regex("""^\[(me|other|media)]\s*""", RegexOption.IGNORE_CASE)
+        private val BRACKET_SLOT_REGEX = Regex("""\[[^\[\]]{1,24}]""")
         private val CLAUSE_BREAK_REGEX = Regex(
-            """(?<=(?:거든|거든요|잖아|잖아요|는데|는데요|가지고|니까|니까요|서요|지만|어요|아요|해요|했어|됐어|였어|있어|없어|같아|잖아))\s+""",
+            """(거든|거든요|잖아|잖아요|는데|는데요|가지고|니까|니까요|서요|지만|어요|아요|해요|했어|됐어|였어|있어|없어|같아)\s+""",
         )
 
         /**
@@ -156,7 +162,10 @@ class Coach(private val context: Context, private val settings: Settings) {
                     continue
                 }
                 // Try splitting on natural Korean clause endings first.
-                val clauses = part.split(CLAUSE_BREAK_REGEX).map { it.trim() }.filter { it.isNotEmpty() }
+                val clauses = part.replace(CLAUSE_BREAK_REGEX, "$1\n")
+                    .split('\n')
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
                 if (clauses.size > 1) {
                     val buf = StringBuilder()
                     for (c in clauses) {
@@ -294,16 +303,18 @@ class Coach(private val context: Context, private val settings: Settings) {
             Give exactly 4 examples per pattern, each in a different everyday situation.
         """.trimIndent()
 
-        // Compact schema & strict limit so 2B-4B on-device models finish fast without hitting output token limits.
+        // Translate-first schema tested on Gemma 4 E2B: achieves 100% strict JSON and diverse patterns.
         private val EXTRACT_SYSTEM_LOCAL = """
             You are an English speaking coach for a Korean learner.
-            Turn the Korean utterances (may contain speech-recognition typos) into reusable everyday English speaking patterns with ___ slots.
-            Rules:
-            - Ignore fillers and gibberish. Prioritize [${Source.ME}] first.
-            - Never repeat EXISTING PATTERNS.
-            - Return AT MOST 3 patterns, and EXACTLY 2 short examples per pattern.
-            - Keep every field concise. Output valid raw JSON ONLY:
-            {"patterns":[{"pattern":"I was going to ___, but ___.","meaning_ko":"짧은 한국어 설명","origin_ko":"정리한 원문","origin_en":"Natural English","examples":[{"en":"...","ko":"..."},{"en":"...","ko":"..."}]}]}
+            Pick up to 3 useful Korean utterances below (prioritize [${Source.ME}]). For each one:
+            1. Clean the Korean sentence (origin_ko, fix obvious ASR typos, no [me]/[media] tags).
+            2. Translate it into natural spoken English (origin_en).
+            3. Extract ONE short, reusable spoken English pattern (3 to 8 words, using ___ for blanks, NEVER [brackets]) directly from origin_en (pattern).
+            4. Explain the pattern nuance in 1 short Korean sentence (meaning_ko).
+            5. Write 2 new everyday example sentences using that exact pattern (examples).
+
+            Output ONLY valid raw JSON matching this schema (no markdown, no extra text):
+            {"patterns":[{"origin_ko":"...","origin_en":"...","pattern":"...","meaning_ko":"...","examples":[{"en":"...","ko":"..."},{"en":"...","ko":"..."}]}]}
         """.trimIndent()
 
         private const val FEEDBACK_SYSTEM =

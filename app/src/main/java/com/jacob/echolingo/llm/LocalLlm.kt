@@ -7,6 +7,7 @@ import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.SamplerConfig
 import com.jacob.echolingo.speech.Models
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -183,6 +184,11 @@ object LocalLlmEngine {
             }
             val conversationConfig = ConversationConfig(
                 systemInstruction = Contents.of(fullSystem),
+                samplerConfig = SamplerConfig(
+                    topK = 40,
+                    topP = 0.9,
+                    temperature = if (json) 0.3 else 0.6,
+                ),
                 maxOutputToken = 2048,
             )
             engine.createConversation(conversationConfig).use { conversation ->
