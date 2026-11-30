@@ -98,6 +98,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
     val status by CaptureService.status.collectAsStateWithLifecycle()
     val debugInfo by CaptureService.debugInfo.collectAsStateWithLifecycle()
     val micLevel by CaptureService.micLevel.collectAsStateWithLifecycle()
+    val micRms by CaptureService.micRms.collectAsStateWithLifecycle()
     val mediaLevel by CaptureService.mediaLevel.collectAsStateWithLifecycle()
     val sttDownload by Models.downloadState.collectAsStateWithLifecycle()
     val installedStt by Models.installedModels.collectAsStateWithLifecycle()
@@ -333,6 +334,10 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                             }
                             if (micActive) {
                                 LinearProgressIndicator(progress = { micLevel }, modifier = Modifier.fillMaxWidth())
+                                Text(
+                                    "실시간 음량 ${"%.3f".format(micRms)} (차단 기준 ${"%.3f".format(minMicRms)})",
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
                             }
                         }
 
@@ -666,7 +671,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                     value = minMicRms,
                     onValueChange = { minMicRms = it },
                     onValueChangeFinished = { settings.minMicRms = minMicRms },
-                    valueRange = 0.005f..0.060f,
+                    valueRange = 0.003f..0.050f,
                 )
                 Text(
                     "최소 인식 점수 ${"%.2f".format(minRecScore)} (파편·반복·저신뢰 인식 제외)",

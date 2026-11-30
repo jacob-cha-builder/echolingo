@@ -9,6 +9,15 @@ data class PatchNoteEntry(
 object PatchNotes {
     val HISTORY: List<PatchNoteEntry> = listOf(
         PatchNoteEntry(
+            version = "0.5.2",
+            title = "마이크 음량 복구 · 실시간 음량 표시",
+            items = listOf(
+                "일부 안드로이드 기기에서 VOICE_RECOGNITION + NoiseSuppressor가 마이크 음량을 과도하게 줄이던 문제 해결 (기본 MIC 프리앰프 복원)",
+                "먼 목소리 차단 기본값 완화 (0.010) 및 슬라이더 범위 확장 (0.003~0.050)",
+                "마이크 음량 게이지 아래에 '실시간 음량 vs 차단 기준' 숫자 표시 추가",
+            ),
+        ),
+        PatchNoteEntry(
             version = "0.5.1",
             title = "한국어 인식 품질 대폭 개선 · Whisper Turbo 추가",
             items = listOf(

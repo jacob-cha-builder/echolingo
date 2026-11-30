@@ -35,7 +35,7 @@ private val FORMAT = AudioFormat.Builder()
     .build()
 
 // Skip Silero VAD ONNX inference during prolonged pure silence / DRM-muted 0-frames (~1s hangover).
-private const val SILENCE_RMS_THRESHOLD = 0.0030f
+private const val SILENCE_RMS_THRESHOLD = 0.0020f
 private const val SILENCE_HANGOVER_FRAMES = 32
 // Keep ~380ms pre-roll audio so the opening consonant/first syllable is never clipped on wake.
 private const val PRE_ROLL_CHUNKS = 6
@@ -54,24 +54,12 @@ private fun AudioRecord.ensureInitialized(label: String): AudioRecord {
 }
 
 @SuppressLint("MissingPermission")
-fun micRecord(): AudioRecord {
-    // VOICE_RECOGNITION uses Android's speech-tuned mic path (cleaner vocals, less room reverb).
-    val vr = runCatching {
-        AudioRecord.Builder()
-            .setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
-            .setAudioFormat(FORMAT)
-            .setBufferSizeInBytes(bufferBytes())
-            .build()
-            .ensureInitialized("마이크")
-    }.getOrNull()
-    if (vr != null) return vr
-    return AudioRecord.Builder()
-        .setAudioSource(MediaRecorder.AudioSource.MIC)
-        .setAudioFormat(FORMAT)
-        .setBufferSizeInBytes(bufferBytes())
-        .build()
-        .ensureInitialized("마이크")
-}
+fun micRecord(): AudioRecord = AudioRecord.Builder()
+    .setAudioSource(MediaRecorder.AudioSource.MIC)
+    .setAudioFormat(FORMAT)
+    .setBufferSizeInBytes(bufferBytes())
+    .build()
+    .ensureInitialized("마이크")
 
 private fun attachNoiseSuppressor(record: AudioRecord): NoiseSuppressor? = runCatching {
     if (NoiseSuppressor.isAvailable()) {
@@ -108,6 +96,7 @@ suspend fun streamSpeechSegments(
     useNoiseSuppressor: Boolean = false,
     isPaused: () -> Boolean = { false },
     onLevel: (Float) -> Unit = {},
+    onRms: (Float) -> Unit = {},
     onSegment: suspend (FloatArray) -> Unit,
 ) = withContext(Dispatchers.IO) {
     val vad = engine.newVad(threshold = vadThreshold, minSilenceDuration = minSilenceDuration)
@@ -161,6 +150,7 @@ suspend fun streamSpeechSegments(
 
                     if (isPaused()) {
                         onLevel(0f)
+                        onRms(0f)
                         vadFilled = 0
                         activeHangover = 0
                         preRoll.clear()
@@ -173,7 +163,8 @@ suspend fun streamSpeechSegments(
                         sumSq += (s * s).toDouble()
                     }
                     val rms = sqrt(sumSq / n).toFloat()
-                    onLevel((rms * 4f).coerceIn(0f, 1f))
+                    onRms(rms)
+                    onLevel((rms * 5f).coerceIn(0f, 1f))
 
                     val wasIdle = activeHangover == 0
                     if (rms >= SILENCE_RMS_THRESHOLD) {
@@ -200,6 +191,7 @@ suspend fun streamSpeechSegments(
                 }
             } finally {
                 onLevel(0f)
+                onRms(0f)
                 // Flush any trailing speech segment cleanly if stopping normally.
                 runCatching {
                     vad.flush()

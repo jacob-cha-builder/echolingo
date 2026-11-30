@@ -162,11 +162,12 @@ class CaptureService : LifecycleService() {
                 streamSpeechSegments(
                     record = micRecord(),
                     engine = engine,
-                    vadThreshold = 0.42f,
+                    vadThreshold = 0.38f,
                     minSilenceDuration = 0.60f,
-                    useNoiseSuppressor = true,
+                    useNoiseSuppressor = false,
                     isPaused = { studyMicPaused },
                     onLevel = { _micLevel.value = it },
+                    onRms = { _micRms.value = it },
                 ) { handleSegment(engine, it, fromMedia = false) }
             } catch (e: CancellationException) {
                 throw e
@@ -191,6 +192,7 @@ class CaptureService : LifecycleService() {
         flushPendingAsync(fromMedia = false)
         _micActive.value = false
         _micLevel.value = 0f
+        _micRms.value = 0f
     }
 
     private fun startPlaybackCapture(engine: SpeechEngine, projectionCode: Int, projectionData: Intent) {
@@ -508,9 +510,9 @@ class CaptureService : LifecycleService() {
             val a = abs(s)
             if (a > peak) peak = a
         }
-        // Lift close speech gently to optimal STT level; distant weak audio is already rejected before here.
-        if (peak in 0.035f..0.45f) {
-            val gain = (0.65f / peak).coerceAtMost(3.0f)
+        // Lift accepted close speech to optimal STT amplitude; distant weak audio is already rejected above.
+        if (peak in 0.020f..0.45f) {
+            val gain = (0.65f / peak).coerceAtMost(4.0f)
             for (i in samples.indices) {
                 samples[i] = (samples[i] * gain).coerceIn(-1f, 1f)
             }
@@ -591,6 +593,7 @@ class CaptureService : LifecycleService() {
         private val _status = MutableStateFlow("중지됨")
         private val _debugInfo = MutableStateFlow("")
         private val _micLevel = MutableStateFlow(0f)
+        private val _micRms = MutableStateFlow(0f)
         private val _mediaLevel = MutableStateFlow(0f)
 
         val running: StateFlow<Boolean> = _running
@@ -599,6 +602,7 @@ class CaptureService : LifecycleService() {
         val status: StateFlow<String> = _status
         val debugInfo: StateFlow<String> = _debugInfo
         val micLevel: StateFlow<Float> = _micLevel
+        val micRms: StateFlow<Float> = _micRms
         val mediaLevel: StateFlow<Float> = _mediaLevel
 
         /** Temporarily pauses background mic capture while the learner speaks in Review/Talk screens. */

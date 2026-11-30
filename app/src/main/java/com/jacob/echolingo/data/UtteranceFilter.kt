@@ -120,11 +120,11 @@ object UtteranceFilter {
         if (metrics.speechRms < minMicRms) {
             return "먼 목소리/음량 부족 (${"%.3f".format(metrics.speechRms)} < ${"%.3f".format(minMicRms)})"
         }
-        val minPeak = (minMicRms * 2.0f).coerceAtLeast(0.038f)
+        val minPeak = (minMicRms * 1.8f).coerceAtLeast(0.022f)
         if (metrics.peak < minPeak) {
             return "피크 음량 부족 (${"%.3f".format(metrics.peak)} < ${"%.3f".format(minPeak)})"
         }
-        if (metrics.snrRatio < 1.45f && metrics.speechRms < minMicRms * 1.6f) {
+        if (metrics.snrRatio < 1.35f && metrics.speechRms < minMicRms * 1.4f) {
             return "주변 소음/울림 과다 (SNR ${"%.1f".format(metrics.snrRatio)})"
         }
         return null
