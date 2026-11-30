@@ -4,11 +4,14 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Card
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -28,6 +31,8 @@ import com.jacob.echolingo.data.Pattern
 import com.jacob.echolingo.data.examples
 import com.jacob.echolingo.data.toJson
 import com.jacob.echolingo.llm.Coach
+import com.jacob.echolingo.llm.LocalLlmEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @Composable
@@ -39,11 +44,18 @@ fun PatternsScreen(db: AppDatabase, coach: Coach, speak: (String) -> Unit) {
         Modifier.padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        item { Text("내 패턴 ${patterns.size}개", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(top = 16.dp)) }
+        item {
+            Text(
+                "내 패턴 ${patterns.size}개 (자주 쓰는 순)",
+                style = MaterialTheme.typography.titleLarge,
+                modifier = Modifier.padding(top = 16.dp),
+            )
+        }
         if (patterns.isEmpty()) item { InfoCard("아직 패턴이 없어요. 수집 탭에서 말소리를 모은 뒤 패턴화를 실행하세요.") }
         items(patterns, key = { it.id }) { p ->
             PatternCard(p, expanded == p.id, db, coach, speak) { expanded = if (expanded == p.id) null else p.id }
         }
+        item { Spacer(Modifier.padding(8.dp)) }
     }
 }
 
@@ -57,13 +69,23 @@ private fun PatternCard(
     onToggle: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val busyStatus by LocalLlmEngine.busyStatus.collectAsStateWithLifecycle()
     val examples = remember(pattern.examplesJson) { pattern.examples() }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
     Card(Modifier.fillMaxWidth().clickable(onClick = onToggle)) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(pattern.template, style = MaterialTheme.typography.titleMedium)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(pattern.template, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                if (pattern.frequency >= 2) {
+                    Text(
+                        "🔥 ×${pattern.frequency}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
             Text(pattern.meaningKo, style = MaterialTheme.typography.bodySmall)
             if (open) {
                 if (pattern.originKo.isNotBlank()) {
@@ -80,19 +102,31 @@ private fun PatternCard(
                     }
                 }
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedButton(enabled = !loading, onClick = {
                         scope.launch {
                             loading = true
                             error = null
-                            runCatching {
+                            try {
                                 val current = pattern.examples()
                                 val more = coach.moreExamples(pattern, current)
                                 db.patterns().update(pattern.copy(examplesJson = (current + more).toJson()))
-                            }.onFailure { error = it.message }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                error = e.message ?: e.toString()
+                            }
                             loading = false
                         }
-                    }) { Text(if (loading) "만드는 중…" else "예문 더 만들기") }
+                    }) {
+                        if (loading) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.size(6.dp))
+                            Text(busyStatus ?: "만드는 중…")
+                        } else {
+                            Text("예문 더 만들기")
+                        }
+                    }
                     TextButton(onClick = { scope.launch { db.patterns().delete(pattern) } }) { Text("삭제") }
                 }
             }

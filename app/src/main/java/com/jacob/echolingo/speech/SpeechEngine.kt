@@ -44,6 +44,7 @@ class SpeechEngine private constructor(private val context: Context) {
     }
 
     private fun buildRecognizer(model: SttModel): OfflineRecognizer {
+        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
         val modelConfig = when (model) {
             SttModel.ZIPFORMER_KO -> OfflineModelConfig(
                 transducer = OfflineTransducerModelConfig(
@@ -53,7 +54,7 @@ class SpeechEngine private constructor(private val context: Context) {
                 ),
                 tokens = Models.path(context, Models.TOKENS),
                 modelType = "transducer",
-                numThreads = 2,
+                numThreads = threads,
             )
             SttModel.SENSEVOICE -> OfflineModelConfig(
                 senseVoice = OfflineSenseVoiceModelConfig(
@@ -62,7 +63,7 @@ class SpeechEngine private constructor(private val context: Context) {
                     useInverseTextNormalization = true,
                 ),
                 tokens = Models.path(context, Models.SV_TOKENS),
-                numThreads = 2,
+                numThreads = threads,
             )
         }
         return OfflineRecognizer(

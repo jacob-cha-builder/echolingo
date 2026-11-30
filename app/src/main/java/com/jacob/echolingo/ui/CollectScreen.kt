@@ -1,11 +1,16 @@
 package com.jacob.echolingo.ui
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings as AndroidSettings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -15,10 +20,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuAnchorType
@@ -36,10 +42,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -47,10 +53,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
@@ -58,9 +65,6 @@ import com.jacob.echolingo.capture.CaptureService
 import com.jacob.echolingo.data.AppDatabase
 import com.jacob.echolingo.data.Settings
 import com.jacob.echolingo.data.Source
-import com.jacob.echolingo.llm.GeminiClient
-import com.jacob.echolingo.llm.GeminiModel
-import com.jacob.echolingo.llm.LlmProvider
 import com.jacob.echolingo.llm.LocalLlmEngine
 import com.jacob.echolingo.llm.LocalLlmModels
 import com.jacob.echolingo.llm.LocalLlmPreset
@@ -89,7 +93,11 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
     val micLevel by CaptureService.micLevel.collectAsStateWithLifecycle()
     val mediaLevel by CaptureService.mediaLevel.collectAsStateWithLifecycle()
     val sttDownload by Models.downloadState.collectAsStateWithLifecycle()
+    val installedStt by Models.installedModels.collectAsStateWithLifecycle()
     val llmDownload by LocalLlmModels.downloadState.collectAsStateWithLifecycle()
+    val installedLlm by LocalLlmModels.installedIds.collectAsStateWithLifecycle()
+    val llmBusyStatus by LocalLlmEngine.busyStatus.collectAsStateWithLifecycle()
+    val patternProgress by PatternWorker.progress.collectAsStateWithLifecycle()
     val updateState by AppUpdater.state.collectAsStateWithLifecycle()
     val enrollState by VoiceEnrollment.state.collectAsStateWithLifecycle()
     val pending by db.utterances().unprocessedCount().collectAsStateWithLifecycle(0)
@@ -99,75 +107,45 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
         .collectAsStateWithLifecycle(emptyList())
 
     var sttModel by remember { mutableStateOf(settings.sttModel) }
-    var sttRefreshTick by remember { mutableIntStateOf(0) }
-    val modelsReady = remember(sttModel, sttDownload.inProgress, sttRefreshTick) {
-        Models.ready(context, sttModel)
-    }
+    val modelsReady = sttModel in installedStt
 
     var meOnly by remember { mutableStateOf(settings.meOnly) }
     var threshold by remember { mutableFloatStateOf(settings.speakerThreshold) }
     var hasVoiceprint by remember { mutableStateOf(settings.voiceprint != null) }
     var message by remember { mutableStateOf<String?>(null) }
 
-    var llmProvider by remember { mutableStateOf(settings.llmProvider) }
-    var apiKey by remember { mutableStateOf(settings.apiKey) }
-    var model by remember { mutableStateOf(settings.model) }
-    var availableModels by remember { mutableStateOf(settings.cachedModels) }
-    var loadingModels by remember { mutableStateOf(false) }
-    var modelStatus by remember { mutableStateOf<String?>(null) }
-    var modelMenuExpanded by remember { mutableStateOf(false) }
-    var customModelMode by remember { mutableStateOf(false) }
-
     var localLlmId by remember { mutableStateOf(settings.localLlmId) }
     var localLlmUseGpu by remember { mutableStateOf(settings.localLlmUseGpu) }
     var localIncludeMedia by remember { mutableStateOf(settings.localIncludeMedia) }
     var localChargingOnly by remember { mutableStateOf(settings.localChargingOnly) }
     var localLlmMenuExpanded by remember { mutableStateOf(false) }
-    var localLlmRefreshTick by remember { mutableIntStateOf(0) }
     val selectedLocalPreset = remember(localLlmId) { LocalLlmModels.presetById(localLlmId) }
-    val localLlmReady = remember(localLlmId, llmDownload.inProgress, localLlmRefreshTick) {
-        LocalLlmModels.ready(context, localLlmId)
-    }
+    val localLlmReady = localLlmId in installedLlm
 
-    fun fetchModels(silent: Boolean = false) {
-        if (loadingModels) return
-        val key = apiKey.trim()
-        if (key.isBlank()) {
-            if (!silent) modelStatus = "먼저 Gemini API 키를 입력하세요."
-            return
+    val workInfo = nowWork.firstOrNull()
+    val patternRunning = patternProgress.running ||
+        workInfo?.state == WorkInfo.State.RUNNING ||
+        workInfo?.state == WorkInfo.State.ENQUEUED
+
+    val powerManager = remember { context.getSystemService(PowerManager::class.java) }
+    var batteryUnrestricted by remember {
+        mutableStateOf(powerManager?.isIgnoringBatteryOptimizations(context.packageName) ?: true)
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                batteryUnrestricted = powerManager?.isIgnoringBatteryOptimizations(context.packageName) ?: true
+            }
         }
-        scope.launch {
-            loadingModels = true
-            if (!silent) modelStatus = null
-            runCatching { GeminiClient.listModels(key) }
-                .onSuccess { fetched ->
-                    if (fetched.isEmpty()) {
-                        modelStatus = "사용 가능한 Gemini 모델을 찾지 못했어요."
-                    } else {
-                        availableModels = fetched
-                        settings.cachedModels = fetched
-                        val currentValid = fetched.any { it.id == model }
-                        if (!currentValid && !customModelMode) {
-                            model = fetched.first().id
-                            settings.model = model
-                            modelStatus = "모델 ${fetched.size}개를 불러왔고 '${fetched.first().displayName}'로 선택했어요."
-                        } else if (!silent) {
-                            modelStatus = "사용 가능한 모델 ${fetched.size}개를 불러왔어요."
-                        }
-                    }
-                }
-                .onFailure { e ->
-                    if (!silent) modelStatus = "모델 목록 불러오기 실패: ${e.message ?: e.toString()}"
-                }
-            loadingModels = false
-        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(Unit) {
         AppUpdater.checkIfNeeded(context)
-        if (llmProvider == LlmProvider.GEMINI_API && apiKey.isNotBlank() && availableModels.isEmpty()) {
-            fetchModels(silent = true)
-        }
+        Models.refreshInstalled(context)
+        LocalLlmModels.refreshInstalled(context)
     }
     LaunchedEffect(enrollState.inProgress) {
         if (!enrollState.inProgress) {
@@ -250,7 +228,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                 }
             }
             Text(
-                "오디오는 파일로 저장하지 않고 인식 후 바로 폐기합니다.",
+                "오디오는 파일로 저장하지 않고 인식 후 바로 폐기합니다. (100% 온디바이스 AI)",
                 style = MaterialTheme.typography.bodySmall,
             )
         }
@@ -261,10 +239,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                 OutlinedCard(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (availableUpdate != null) {
-                            Text(
-                                "새 버전 ${availableUpdate.tag} 사용 가능",
-                                style = MaterialTheme.typography.titleSmall,
-                            )
+                            Text("새 버전 ${availableUpdate.tag} 사용 가능", style = MaterialTheme.typography.titleSmall)
                             if (availableUpdate.notes.isNotBlank()) {
                                 Text(availableUpdate.notes.take(240), style = MaterialTheme.typography.bodySmall)
                             }
@@ -290,15 +265,13 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                 }
                             }
                         }
-                        updateState.message?.let {
-                            Text(it, style = MaterialTheme.typography.bodySmall)
-                        }
+                        updateState.message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                     }
                 }
             }
         }
 
-        // 1. Independent Mic & Phone Audio ON/OFF capture controls + live meters
+        // 1. Independent Mic & Phone Audio ON/OFF capture controls
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("상태: $status", style = MaterialTheme.typography.bodyMedium)
@@ -320,11 +293,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                             ) { on ->
                                 message = null
                                 VoiceEnrollment.clearMessage()
-                                if (on) {
-                                    withMic { CaptureService.startMic(context) }
-                                } else {
-                                    CaptureService.stopMic(context)
-                                }
+                                if (on) withMic { CaptureService.startMic(context) } else CaptureService.stopMic(context)
                             }
                             if (micActive) {
                                 LinearProgressIndicator(progress = { micLevel }, modifier = Modifier.fillMaxWidth())
@@ -336,17 +305,13 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             ToggleRow(
                                 title = "📺 폰 소리 수집",
-                                subtitle = "유튜브·영상·통화 미디어 등 (켤 때 화면 캡처 동의)",
+                                subtitle = "유튜브·영상·미디어 등 (켤 때 화면 캡처 동의)",
                                 checked = mediaActive,
                                 enabled = (modelsReady || mediaActive) && !enrollState.inProgress,
                             ) { on ->
                                 message = null
                                 VoiceEnrollment.clearMessage()
-                                if (on) {
-                                    withMic(::launchMediaConsent)
-                                } else {
-                                    CaptureService.stopMedia(context)
-                                }
+                                if (on) withMic(::launchMediaConsent) else CaptureService.stopMedia(context)
                             }
                             if (mediaActive) {
                                 LinearProgressIndicator(progress = { mediaLevel }, modifier = Modifier.fillMaxWidth())
@@ -362,6 +327,21 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                 if (running) {
                     OutlinedButton(onClick = { CaptureService.stop(context) }) { Text("■ 전체 수집 중지") }
                 }
+                if (!batteryUnrestricted) {
+                    @SuppressLint("BatteryLife")
+                    OutlinedButton(onClick = {
+                        val intent = Intent(
+                            AndroidSettings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:${context.packageName}"),
+                        )
+                        runCatching { context.startActivity(intent) }
+                            .onFailure {
+                                context.startActivity(Intent(AndroidSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            }
+                    }) {
+                        Text("⚡ 화면 꺼져도 계속 수집하기 (배터리 제한 해제)")
+                    }
+                }
             }
         }
 
@@ -370,14 +350,228 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
             item { InfoCard(banner) }
         }
 
-        // 2. STT Model selector & downloader
+        // 2. Patternization control + rich loading progress (kept high for quick daily access!)
+        item {
+            HorizontalDivider()
+            OutlinedCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("오늘의 패턴 만들기", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "대기 문장 ${pending}개 · 반복해서 말한 표현을 우선 추출하고 이미 있는 패턴은 집중도를 높입니다.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Button(
+                            enabled = !patternRunning && pending > 0 && localLlmReady,
+                            onClick = {
+                                message = null
+                                PatternWorker.runNow(context)
+                            },
+                        ) {
+                            if (patternRunning) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Spacer(Modifier.size(8.dp))
+                                Text("패턴화 중…")
+                            } else {
+                                Text("지금 패턴화")
+                            }
+                        }
+                        OutlinedButton(
+                            enabled = !patternRunning && pending > 0,
+                            onClick = {
+                                scope.launch {
+                                    val removed = PatternWorker.purgeNoise(context)
+                                    message = if (removed > 0) {
+                                        "짧거나 의미 없는 문장 ${removed}개를 정리했어요."
+                                    } else {
+                                        "정리할 잡음 문장이 없어요."
+                                    }
+                                }
+                            },
+                        ) { Text("잡음 정리") }
+                    }
+
+                    if (patternRunning) {
+                        val stageText = buildString {
+                            append(patternProgress.stage.ifBlank { "로컬 AI 준비 중…" })
+                            if (!llmBusyStatus.isNullOrBlank()) {
+                                append(" · ")
+                                append(llmBusyStatus)
+                            }
+                        }
+                        Text(stageText, style = MaterialTheme.typography.bodySmall)
+                        if (patternProgress.total > 0) {
+                            LinearProgressIndicator(
+                                progress = { patternProgress.done.toFloat() / patternProgress.total },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Text(
+                                "진행 ${patternProgress.done}/${patternProgress.total} · 새 패턴 ${patternProgress.added}개 · 반복 강화 ${patternProgress.boosted}개",
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                    } else {
+                        workInfo?.let { info ->
+                            val text = when (info.state) {
+                                WorkInfo.State.SUCCEEDED -> {
+                                    val added = info.outputData.getInt(PatternWorker.KEY_ADDED, 0)
+                                    val boosted = info.outputData.getInt(PatternWorker.KEY_BOOSTED, 0)
+                                    val cleaned = info.outputData.getInt(PatternWorker.KEY_CLEANED, 0)
+                                    buildString {
+                                        append("완료: 새 패턴 ${added}개")
+                                        if (boosted > 0) append(" · 자주 쓰는 패턴 강화 ${boosted}개")
+                                        if (cleaned > 0) append(" · 잡음 ${cleaned}개 정리")
+                                    }
+                                }
+                                WorkInfo.State.FAILED -> "실패: ${info.outputData.getString(PatternWorker.KEY_ERROR)}"
+                                else -> null
+                            }
+                            text?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Recent utterances (scrollable box; delete buttons locked while patternizing!)
+        item {
+            HorizontalDivider()
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("최근 수집한 문장 (${recent.size}개)", style = MaterialTheme.typography.titleMedium)
+                if (patternRunning) {
+                    Text("🔒 패턴화 중 삭제 잠금", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+            Spacer(Modifier.padding(top = 6.dp))
+            OutlinedCard(Modifier.fillMaxWidth()) {
+                if (recent.isEmpty()) {
+                    Text(
+                        "아직 수집된 문장이 없어요.",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 280.dp)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(recent, key = { it.id }) { u ->
+                            val formattedTime = remember(u.id, u.createdAt) {
+                                Instant.ofEpochMilli(u.createdAt)
+                                    .atZone(ZoneId.systemDefault())
+                                    .format(TIME_FORMATTER)
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    val tag = when (u.source) {
+                                        Source.ME -> "🙋"
+                                        Source.OTHER -> "👥"
+                                        else -> "📺"
+                                    }
+                                    Column(Modifier.weight(1f)) {
+                                        Text("$tag ${u.text}", style = MaterialTheme.typography.bodyMedium)
+                                        Text(
+                                            formattedTime + when {
+                                                u.processed -> " · 패턴화됨"
+                                                patternRunning -> " · 패턴화 중…"
+                                                else -> ""
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                        )
+                                    }
+                                    TextButton(
+                                        enabled = !patternRunning,
+                                        onClick = { scope.launch { db.utterances().delete(u.id) } },
+                                    ) { Text("삭제") }
+                                }
+                                HorizontalDivider()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. On-device Local AI Model settings (Pure local LiteRT-LM)
         item {
             HorizontalDivider()
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("음성 인식 모델 (온디바이스 STT · HuggingFace)", style = MaterialTheme.typography.titleMedium)
+                Text("온디바이스 AI 모델 (LiteRT-LM)", style = MaterialTheme.typography.titleMedium)
+                LocalLlmSelector(
+                    selected = selectedLocalPreset,
+                    ready = localLlmReady,
+                    expanded = localLlmMenuExpanded,
+                    useGpu = localLlmUseGpu,
+                    includeMedia = localIncludeMedia,
+                    chargingOnly = localChargingOnly,
+                    downloading = llmDownload.inProgress,
+                    downloadTargetId = llmDownload.targetId,
+                    downloadProgress = llmDownload.progress,
+                    downloadedMb = llmDownload.downloadedMb,
+                    totalMb = llmDownload.totalMb,
+                    installedIds = installedLlm,
+                    onExpandedChange = { localLlmMenuExpanded = it },
+                    onSelect = { preset ->
+                        localLlmId = preset.id
+                        settings.localLlmId = preset.id
+                        localLlmMenuExpanded = false
+                    },
+                    onToggleGpu = { gpu ->
+                        localLlmUseGpu = gpu
+                        settings.localLlmUseGpu = gpu
+                    },
+                    onToggleIncludeMedia = { inc ->
+                        localIncludeMedia = inc
+                        settings.localIncludeMedia = inc
+                    },
+                    onToggleChargingOnly = { chg ->
+                        localChargingOnly = chg
+                        settings.localChargingOnly = chg
+                        PatternWorker.schedule(context)
+                    },
+                    onDownload = {
+                        message = null
+                        LocalLlmModels.startDownload(context, selectedLocalPreset)
+                    },
+                    onCancelDownload = { LocalLlmModels.cancelDownload() },
+                    onDelete = {
+                        if (!LocalLlmModels.delete(context, selectedLocalPreset.id)) {
+                            message = "모델이 사용 중이거나 다운로드 중이라 삭제할 수 없어요."
+                        }
+                    },
+                    onUnloadRam = {
+                        val freedNow = LocalLlmEngine.unload()
+                        message = if (freedNow) {
+                            "로컬 AI 메모리를 비웠어요."
+                        } else {
+                            "추론 중이라 작업이 끝나는 즉시 메모리를 비울게요."
+                        }
+                    },
+                )
+            }
+        }
+
+        // 5. STT Model selector & downloader
+        item {
+            HorizontalDivider()
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("음성 인식 모델 (온디바이스 STT)", style = MaterialTheme.typography.titleMedium)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     SttModel.entries.forEach { m ->
-                        val ready = Models.ready(context, m)
+                        val ready = m in installedStt
                         FilterChip(
                             selected = sttModel == m,
                             onClick = {
@@ -411,28 +605,24 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text("✓ 설치됨", style = MaterialTheme.typography.bodySmall)
                         if (!running) {
-                            TextButton(onClick = {
-                                Models.deleteAsrFiles(context, sttModel)
-                                sttRefreshTick++
-                            }) { Text("모델 파일 삭제") }
+                            TextButton(onClick = { Models.deleteAsrFiles(context, sttModel) }) {
+                                Text("모델 파일 삭제")
+                            }
                         }
                     }
                 }
             }
         }
 
-        // 3. Mic speaker filter & voiceprint enrollment
+        // 6. Mic speaker filter & voiceprint enrollment
         item {
             HorizontalDivider()
-            Text("마이크 화자 필터", style = MaterialTheme.typography.titleMedium)
-            ToggleRow("내 목소리만 남기기", "마이크 수집 시 내 목소리만 저장 (목소리 등록 필요)", meOnly) {
-                meOnly = it
-                settings.meOnly = it
-            }
-        }
-
-        item {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("마이크 화자 필터", style = MaterialTheme.typography.titleMedium)
+                ToggleRow("내 목소리만 남기기", "마이크 수집 시 내 목소리만 저장 (목소리 등록 필요)", meOnly) {
+                    meOnly = it
+                    settings.meOnly = it
+                }
                 Text(
                     if (hasVoiceprint) "목소리 등록됨" else "목소리 미등록 (마이크 소리는 모두 '나'로 기록됩니다)",
                     style = MaterialTheme.typography.bodyMedium,
@@ -462,200 +652,6 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
             }
         }
 
-        // 4. Patternization / Coach LLM settings (Gemini API OR On-Device LiteRT-LM)
-        item {
-            HorizontalDivider()
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("패턴화 / 코칭 AI 엔진", style = MaterialTheme.typography.titleMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    LlmProvider.entries.forEach { p ->
-                        FilterChip(
-                            selected = llmProvider == p,
-                            onClick = {
-                                llmProvider = p
-                                settings.llmProvider = p
-                                PatternWorker.schedule(context)
-                            },
-                            label = { Text(p.label) },
-                        )
-                    }
-                }
-
-                if (llmProvider == LlmProvider.GEMINI_API) {
-                    OutlinedTextField(
-                        value = apiKey,
-                        onValueChange = { v ->
-                            apiKey = v
-                            runCatching { settings.apiKey = v }
-                                .onFailure { message = it.message ?: "API 키 저장 실패" }
-                        },
-                        label = { Text("Gemini API 키 (aistudio.google.com에서 무료 발급)") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    ModelSelector(
-                        selectedId = model,
-                        models = availableModels,
-                        expanded = modelMenuExpanded,
-                        customMode = customModelMode,
-                        loading = loadingModels,
-                        hasApiKey = apiKey.isNotBlank(),
-                        onExpandedChange = { open ->
-                            modelMenuExpanded = open
-                            if (open && availableModels.isEmpty() && apiKey.isNotBlank() && !loadingModels) {
-                                fetchModels(silent = false)
-                            }
-                        },
-                        onSelectModel = { picked ->
-                            customModelMode = false
-                            model = picked.id
-                            settings.model = picked.id
-                            modelMenuExpanded = false
-                        },
-                        onEnableCustom = {
-                            customModelMode = true
-                            modelMenuExpanded = false
-                        },
-                        onCustomChange = { v ->
-                            model = v
-                            settings.model = v
-                        },
-                        onRefresh = { fetchModels(silent = false) },
-                    )
-                    modelStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-                } else {
-                    LocalLlmSelector(
-                        selected = selectedLocalPreset,
-                        ready = localLlmReady,
-                        expanded = localLlmMenuExpanded,
-                        useGpu = localLlmUseGpu,
-                        includeMedia = localIncludeMedia,
-                        chargingOnly = localChargingOnly,
-                        downloading = llmDownload.inProgress,
-                        downloadTargetId = llmDownload.targetId,
-                        downloadProgress = llmDownload.progress,
-                        downloadedMb = llmDownload.downloadedMb,
-                        totalMb = llmDownload.totalMb,
-                        isPresetReady = { LocalLlmModels.ready(context, it.id) },
-                        onExpandedChange = { localLlmMenuExpanded = it },
-                        onSelect = { preset ->
-                            localLlmId = preset.id
-                            settings.localLlmId = preset.id
-                            localLlmMenuExpanded = false
-                        },
-                        onToggleGpu = { gpu ->
-                            localLlmUseGpu = gpu
-                            settings.localLlmUseGpu = gpu
-                        },
-                        onToggleIncludeMedia = { inc ->
-                            localIncludeMedia = inc
-                            settings.localIncludeMedia = inc
-                        },
-                        onToggleChargingOnly = { chg ->
-                            localChargingOnly = chg
-                            settings.localChargingOnly = chg
-                            PatternWorker.schedule(context)
-                        },
-                        onDownload = {
-                            message = null
-                            LocalLlmModels.startDownload(context, selectedLocalPreset)
-                        },
-                        onCancelDownload = { LocalLlmModels.cancelDownload() },
-                        onDelete = {
-                            if (LocalLlmModels.delete(context, selectedLocalPreset.id)) {
-                                localLlmRefreshTick++
-                            } else {
-                                message = "모델이 사용 중이거나 다운로드 중이라 삭제할 수 없어요."
-                            }
-                        },
-                        onUnloadRam = {
-                            val freedNow = LocalLlmEngine.unload()
-                            message = if (freedNow) {
-                                "로컬 AI 메모리를 비웠어요."
-                            } else {
-                                "추론 중이라 작업이 끝나는 즉시 메모리를 비울게요."
-                            }
-                        },
-                    )
-                }
-            }
-        }
-
-        item {
-            val workInfo = nowWork.firstOrNull()
-            val patternRunning = workInfo?.state == WorkInfo.State.RUNNING || workInfo?.state == WorkInfo.State.ENQUEUED
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("패턴화 대기 문장: ${pending}개 (1시간마다 자동, 8문장 이상일 때)")
-                Button(
-                    enabled = !patternRunning && pending > 0,
-                    onClick = { PatternWorker.runNow(context) },
-                ) { Text(if (patternRunning) "패턴화 중…" else "지금 패턴화") }
-                if (patternRunning) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
-                workInfo?.let { info ->
-                    val text = when (info.state) {
-                        WorkInfo.State.SUCCEEDED -> "완료: 새 패턴 ${info.outputData.getInt(PatternWorker.KEY_ADDED, 0)}개"
-                        WorkInfo.State.FAILED -> "실패: ${info.outputData.getString(PatternWorker.KEY_ERROR)}"
-                        WorkInfo.State.RUNNING -> "패턴화 중… (로컬 모델은 10~40초 걸릴 수 있어요)"
-                        WorkInfo.State.ENQUEUED -> "대기 중…"
-                        else -> info.state.name
-                    }
-                    Text(text, style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        }
-
-        item {
-            HorizontalDivider()
-            Text("최근 수집한 문장 (${recent.size}개)", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.padding(top = 6.dp))
-            OutlinedCard(Modifier.fillMaxWidth()) {
-                if (recent.isEmpty()) {
-                    Text(
-                        "아직 수집된 문장이 없어요.",
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(12.dp),
-                    )
-                } else {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 320.dp)
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        items(recent, key = { it.id }) { u ->
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    val tag = when (u.source) {
-                                        Source.ME -> "🙋"
-                                        Source.OTHER -> "👥"
-                                        else -> "📺"
-                                    }
-                                    val formattedTime = Instant.ofEpochMilli(u.createdAt)
-                                        .atZone(ZoneId.systemDefault())
-                                        .format(TIME_FORMATTER)
-                                    Column(Modifier.weight(1f)) {
-                                        Text("$tag ${u.text}", style = MaterialTheme.typography.bodyMedium)
-                                        Text(
-                                            formattedTime + if (u.processed) " · 패턴화됨" else "",
-                                            style = MaterialTheme.typography.labelSmall,
-                                        )
-                                    }
-                                    TextButton(onClick = { scope.launch { db.utterances().delete(u.id) } }) {
-                                        Text("삭제")
-                                    }
-                                }
-                                HorizontalDivider()
-                            }
-                        }
-                    }
-                }
-            }
-        }
         item { Spacer(Modifier.padding(8.dp)) }
     }
 }
@@ -674,7 +670,7 @@ private fun LocalLlmSelector(
     downloadProgress: Float,
     downloadedMb: Float,
     totalMb: Float,
-    isPresetReady: (LocalLlmPreset) -> Boolean,
+    installedIds: Set<String>,
     onExpandedChange: (Boolean) -> Unit,
     onSelect: (LocalLlmPreset) -> Unit,
     onToggleGpu: (Boolean) -> Unit,
@@ -695,7 +691,7 @@ private fun LocalLlmSelector(
                 value = "${if (ready) "✓ " else ""}${selected.displayName}",
                 onValueChange = {},
                 readOnly = true,
-                label = { Text("온디바이스 로컬 모델 (HuggingFace · LiteRT-LM)") },
+                label = { Text("로컬 AI 모델 (HuggingFace · LiteRT-LM)") },
                 supportingText = { Text("${selected.description} · ${selected.sizeHint}") },
                 trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
                 singleLine = true,
@@ -708,7 +704,7 @@ private fun LocalLlmSelector(
                 onDismissRequest = { onExpandedChange(false) },
             ) {
                 LocalLlmModels.PRESETS.forEach { preset ->
-                    val installed = isPresetReady(preset)
+                    val installed = preset.id in installedIds
                     DropdownMenuItem(
                         text = {
                             Column {
@@ -740,7 +736,7 @@ private fun LocalLlmSelector(
             LinearProgressIndicator(progress = { downloadProgress }, modifier = Modifier.fillMaxWidth())
             OutlinedButton(onClick = onCancelDownload) { Text("다운로드 취소") }
         } else if (!ready) {
-            InfoCard("API 키 없이 오프라인으로 패턴화합니다. 용량이 크므로 Wi-Fi에서 다운로드하세요 (${selected.sizeHint}).")
+            InfoCard("완전 오프라인으로 패턴화합니다. 용량이 크므로 Wi-Fi에서 다운로드하세요 (${selected.sizeHint}).")
             Button(onClick = onDownload) { Text("${selected.displayName} 내려받기 (${selected.sizeHint})") }
         } else {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -758,7 +754,7 @@ private fun LocalLlmSelector(
         )
         ToggleRow(
             title = "로컬 패턴화에 폰 소리(유튜브 등) 포함",
-            subtitle = "끄면 내 목소리([me]) 위주로만 로컬 패턴을 추출합니다",
+            subtitle = "끄면 내 목소리([me]) 위주로만 패턴을 추출합니다",
             checked = includeMedia,
             onChange = onToggleIncludeMedia,
         )
@@ -768,117 +764,6 @@ private fun LocalLlmSelector(
             checked = chargingOnly,
             onChange = onToggleChargingOnly,
         )
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun ModelSelector(
-    selectedId: String,
-    models: List<GeminiModel>,
-    expanded: Boolean,
-    customMode: Boolean,
-    loading: Boolean,
-    hasApiKey: Boolean,
-    onExpandedChange: (Boolean) -> Unit,
-    onSelectModel: (GeminiModel) -> Unit,
-    onEnableCustom: () -> Unit,
-    onCustomChange: (String) -> Unit,
-    onRefresh: () -> Unit,
-) {
-    val selectedModel = models.firstOrNull { it.id == selectedId }
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        ExposedDropdownMenuBox(
-            expanded = expanded,
-            onExpandedChange = onExpandedChange,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            val anchorType = if (customMode) {
-                ExposedDropdownMenuAnchorType.PrimaryEditable
-            } else {
-                ExposedDropdownMenuAnchorType.PrimaryNotEditable
-            }
-            OutlinedTextField(
-                value = if (customMode) selectedId else (selectedModel?.displayName ?: selectedId),
-                onValueChange = { if (customMode) onCustomChange(it) },
-                readOnly = !customMode,
-                label = { Text(if (customMode) "모델 ID 직접 입력" else "Gemini 모델") },
-                supportingText = {
-                    val info = when {
-                        customMode -> "API 모델 ID를 직접 입력하세요 (예: gemini-2.5-flash)"
-                        selectedModel != null -> selectedModel.id
-                        models.isEmpty() -> "API 키 입력 후 '모델 목록 불러오기'를 누르면 드롭다운에서 고를 수 있어요"
-                        else -> "$selectedId (현재 목록에 없음 — 다른 모델을 선택하세요)"
-                    }
-                    Text(info)
-                },
-                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-                singleLine = true,
-                modifier = Modifier
-                    .menuAnchor(anchorType)
-                    .fillMaxWidth(),
-            )
-            ExposedDropdownMenu(
-                expanded = expanded,
-                onDismissRequest = { onExpandedChange(false) },
-            ) {
-                if (loading) {
-                    DropdownMenuItem(
-                        text = { Text("모델 목록 불러오는 중…") },
-                        onClick = {},
-                        enabled = false,
-                    )
-                } else if (models.isEmpty()) {
-                    DropdownMenuItem(
-                        text = {
-                            Text(if (hasApiKey) "모델 목록 불러오기" else "먼저 API 키를 입력하세요")
-                        },
-                        enabled = hasApiKey,
-                        onClick = {
-                            onExpandedChange(false)
-                            onRefresh()
-                        },
-                    )
-                } else {
-                    models.forEach { m ->
-                        val isSelected = m.id == selectedId
-                        DropdownMenuItem(
-                            text = {
-                                Column {
-                                    Text(
-                                        text = if (isSelected) "✓ ${m.displayName}" else m.displayName,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                    )
-                                    Text(
-                                        text = m.id,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            },
-                            onClick = { onSelectModel(m) },
-                        )
-                    }
-                }
-                HorizontalDivider()
-                DropdownMenuItem(
-                    text = { Text("직접 입력…") },
-                    onClick = onEnableCustom,
-                )
-            }
-        }
-        OutlinedButton(
-            enabled = hasApiKey && !loading,
-            onClick = onRefresh,
-        ) {
-            Text(
-                when {
-                    loading -> "모델 목록 불러오는 중…"
-                    models.isEmpty() -> "모델 목록 불러오기"
-                    else -> "모델 목록 새로고침 (${models.size}개)"
-                },
-            )
-        }
     }
 }
 

@@ -25,15 +25,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
-enum class LlmProvider(val id: String, val label: String) {
-    GEMINI_API("gemini_api", "Gemini API (클라우드)"),
-    LOCAL_LITERT("local_litert", "온디바이스 로컬 (LiteRT-LM)");
-
-    companion object {
-        fun fromId(id: String?): LlmProvider = entries.firstOrNull { it.id == id } ?: GEMINI_API
-    }
-}
-
 data class LocalLlmPreset(
     val id: String,
     val displayName: String,
@@ -103,6 +94,10 @@ object LocalLlmModels {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _downloadState = MutableStateFlow(LlmDownloadUiState())
     val downloadState: StateFlow<LlmDownloadUiState> = _downloadState
+
+    private val _installedIds = MutableStateFlow<Set<String>>(emptySet())
+    val installedIds: StateFlow<Set<String>> = _installedIds
+
     private var activeJob: Job? = null
 
     fun presetById(id: String): LocalLlmPreset = PRESETS.firstOrNull { it.id == id } ?: PRESETS.first()
@@ -119,13 +114,24 @@ object LocalLlmModels {
         return fileFor(context, id).length() >= preset.minBytes
     }
 
+    /** Refreshes installed preset set off the main thread so Compose never blocks on File.length(). */
+    fun refreshInstalled(context: Context) {
+        val appContext = context.applicationContext
+        scope.launch {
+            val found = PRESETS.filter { ready(appContext, it.id) }.mapTo(HashSet()) { it.id }
+            _installedIds.value = found
+        }
+    }
+
     /** Returns false if the model is currently downloading or actively running inference. */
     fun delete(context: Context, id: String): Boolean {
         val state = _downloadState.value
         if (state.inProgress && state.targetId == id) return false
         val file = fileFor(context, id)
         if (!LocalLlmEngine.unloadIfMatching(file.absolutePath)) return false
-        return !file.exists() || file.delete()
+        val ok = !file.exists() || file.delete()
+        refreshInstalled(context)
+        return ok
     }
 
     fun startDownload(context: Context, preset: LocalLlmPreset) {
@@ -146,6 +152,7 @@ object LocalLlmModels {
                     )
                 }
                 _downloadState.value = LlmDownloadUiState(inProgress = false)
+                refreshInstalled(appContext)
             } catch (e: CancellationException) {
                 _downloadState.value = LlmDownloadUiState(inProgress = false)
                 throw e
@@ -165,7 +172,8 @@ object LocalLlmModels {
 }
 
 object LocalLlmEngine {
-    private const val MAX_NUM_TOKENS = 2048
+    // 1536 tokens cuts KV-cache RAM ~30% vs 2048 while comfortably fitting single-utterance prompts + outputs.
+    private const val MAX_NUM_TOKENS = 1536
     private const val IDLE_UNLOAD_MS = 90_000L
     private const val MIN_AVAIL_MEM_BYTES = 1_100L * 1024L * 1024L
 
@@ -182,6 +190,9 @@ object LocalLlmEngine {
     @Volatile
     private var pendingUnload: Boolean = false
 
+    private val _busyStatus = MutableStateFlow<String?>(null)
+    val busyStatus: StateFlow<String?> = _busyStatus
+
     private val THINK_BLOCK_REGEX = Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE)
     private val UNCLOSED_THINK_REGEX = Regex("""<think>[\s\S]*$""", RegexOption.IGNORE_CASE)
 
@@ -192,26 +203,30 @@ object LocalLlmEngine {
         system: String,
         user: String,
         json: Boolean = false,
-        maxOutputTokens: Int = 768,
+        maxOutputTokens: Int = 384,
     ): String = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
         val preset = LocalLlmModels.presetById(modelId)
         val modelFile = LocalLlmModels.fileFor(appContext, preset.id)
         require(modelFile.length() >= preset.minBytes) {
-            "로컬 모델(${preset.displayName})이 아직 내려받아지지 않았어요. 수집 탭에서 먼저 다운로드하세요."
+            "로컬 모델(${preset.displayName})을 수집 탭에서 먼저 다운로드하세요."
         }
 
         idleJob?.cancel()
         lock.withLock {
             pendingUnload = false
             try {
+                val needLoad = cachedEngine == null || cachedPath != modelFile.absolutePath
+                if (needLoad) {
+                    _busyStatus.value = "${preset.displayName} 모델 불러오는 중…"
+                }
                 val engine = getOrInitEngine(appContext, modelFile.absolutePath, preferGpu)
+                _busyStatus.value = "로컬 AI 생성 중…"
                 val fullSystem = if (json) {
                     "$system\nIMPORTANT: Output valid raw JSON only. No markdown fences or extra text."
                 } else {
                     system
                 }
-                // Suppress Qwen3 thinking blocks so output token budget is spent on the answer.
                 val effectiveUser = if (preset.isQwen3) "/no_think\n$user" else user
                 val conversationConfig = ConversationConfig(
                     systemInstruction = Contents.of(fullSystem),
@@ -236,6 +251,7 @@ object LocalLlmEngine {
                     cleaned
                 }
             } finally {
+                _busyStatus.value = null
                 if (pendingUnload) {
                     pendingUnload = false
                     closeLocked()
@@ -248,7 +264,6 @@ object LocalLlmEngine {
 
     private fun getOrInitEngine(appContext: Context, path: String, preferGpu: Boolean): Engine {
         val settings = Settings(appContext)
-        // If a previous GPU initialization crashed the process with SIGSEGV, auto-disable GPU.
         if (settings.gpuInitInProgress) {
             settings.gpuInitInProgress = false
             settings.gpuDisabledByCrash = true
@@ -309,7 +324,6 @@ object LocalLlmEngine {
         }
         cachedEngine = cpuEngine
         cachedPath = path
-        // Match effectiveWantGpu after fallback so next call reuses CPU engine instead of reloading!
         cachedRequestedGpu = false
         activeGpu = false
         return cpuEngine
@@ -322,7 +336,7 @@ object LocalLlmEngine {
         if (memInfo.lowMemory || memInfo.availMem < MIN_AVAIL_MEM_BYTES) {
             val availMb = memInfo.availMem / (1024L * 1024L)
             throw IllegalStateException(
-                "기기 여유 메모리가 부족합니다 (${availMb}MB). 다른 앱을 닫거나 더 가벼운 모델(Qwen3 1.7B)을 사용하세요.",
+                "기기 여유 메모리가 부족합니다 (${availMb}MB). 다른 앱을 닫거나 Qwen3 1.7B를 사용해 보세요.",
             )
         }
     }
@@ -335,10 +349,6 @@ object LocalLlmEngine {
         }
     }
 
-    /**
-     * Releases cached native memory immediately if idle, or schedules immediate release
-     * once the active inference completes. Returns `true` if freed right away.
-     */
     fun unload(): Boolean {
         idleJob?.cancel()
         if (lock.tryLock()) {
@@ -354,7 +364,6 @@ object LocalLlmEngine {
         return false
     }
 
-    /** Returns `true` if safe to delete the file (either not loaded or successfully unloaded). */
     fun unloadIfMatching(path: String): Boolean {
         if (cachedPath != path) return true
         return unload()

@@ -11,6 +11,7 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -22,6 +23,7 @@ import com.jacob.echolingo.data.AppDatabase
 import com.jacob.echolingo.data.Settings
 import com.jacob.echolingo.data.Source
 import com.jacob.echolingo.data.Utterance
+import com.jacob.echolingo.data.UtteranceFilter
 import com.jacob.echolingo.speech.Models
 import com.jacob.echolingo.speech.SAMPLE_RATE
 import com.jacob.echolingo.speech.SpeechEngine
@@ -43,6 +45,7 @@ import kotlin.math.abs
 class CaptureService : LifecycleService() {
 
     private var projection: MediaProjection? = null
+    private var wakeLock: PowerManager.WakeLock? = null
     private var micJob: Job? = null
     private var playbackJob: Job? = null
     private var stoppedWithError = false
@@ -52,21 +55,25 @@ class CaptureService : LifecycleService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
+        val settings = Settings(this)
 
         when (intent?.action) {
             ACTION_STOP_MIC -> {
+                settings.micKeepRunning = false
                 stopMicCapture()
                 updateForegroundOrStop()
-                return START_NOT_STICKY
+                return if (_micActive.value) START_STICKY else START_NOT_STICKY
             }
             ACTION_STOP_MEDIA -> {
                 stopPlaybackCapture()
                 updateForegroundOrStop()
-                return START_NOT_STICKY
+                return if (_micActive.value) START_STICKY else START_NOT_STICKY
             }
         }
 
-        val wantsMic = intent?.action == ACTION_START_MIC || intent?.action == null
+        // Handle OS sticky restart (intent == null) by resuming mic if user had kept it ON.
+        val stickyRestartMic = intent == null && settings.micKeepRunning
+        val wantsMic = intent?.action == ACTION_START_MIC || stickyRestartMic
         val projectionData = intent?.let { IntentCompat.getParcelableExtra(it, EXTRA_DATA, Intent::class.java) }
         val projectionCode = intent?.getIntExtra(EXTRA_CODE, 0) ?: 0
         val wantsMedia = intent?.action == ACTION_START_MEDIA && projectionData != null
@@ -96,18 +103,38 @@ class CaptureService : LifecycleService() {
             return START_NOT_STICKY
         }
 
+        acquireWakeLock()
         val engine = SpeechEngine.get(this)
         stoppedWithError = false
 
-        if (wantsMic && micJob?.isActive != true) {
-            startMicCapture(engine)
+        if (wantsMic) {
+            settings.micKeepRunning = true
+            if (micJob?.isActive != true) {
+                startMicCapture(engine)
+            }
         }
         if (wantsMedia) {
             startPlaybackCapture(engine, projectionCode, projectionData)
         }
 
         syncRunningState()
-        return START_NOT_STICKY
+        return if (_micActive.value) START_STICKY else START_NOT_STICKY
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val pm = getSystemService(PowerManager::class.java) ?: return
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "EchoLingo:CaptureWakeLock").apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        }
+        wakeLock = null
     }
 
     private fun startMicCapture(engine: SpeechEngine) {
@@ -262,7 +289,8 @@ class CaptureService : LifecycleService() {
     }
 
     private suspend fun handleSegment(engine: SpeechEngine, samples: FloatArray, fromMedia: Boolean) {
-        if (samples.size < SAMPLE_RATE / 3) {
+        // Ignore sub-0.7s clips (coughs, short fillers, fragments) before touching ASR.
+        if (samples.size < (SAMPLE_RATE * 7) / 10) {
             samples.fill(0f)
             return
         }
@@ -288,8 +316,8 @@ class CaptureService : LifecycleService() {
                     return@withLock
                 }
                 val t = engine.transcribe(samples)
-                if (t.text.length < 2) {
-                    nextDebug = "짧은 소리/잡음 무시 (${"%.1f".format(samples.size.toFloat() / SAMPLE_RATE)}초)"
+                if (!UtteranceFilter.isMeaningful(t.text)) {
+                    nextDebug = "짧은 말/추임새 제외: ${t.text.take(16)}"
                     return@withLock
                 }
                 utteranceToInsert = Utterance(
@@ -352,6 +380,7 @@ class CaptureService : LifecycleService() {
     override fun onDestroy() {
         stopMicCapture()
         stopPlaybackCapture()
+        releaseWakeLock()
         _running.value = false
         if (!stoppedWithError) {
             _status.value = "중지됨"
@@ -445,6 +474,7 @@ class CaptureService : LifecycleService() {
         }
 
         fun stop(context: Context) {
+            Settings(context).micKeepRunning = false
             context.stopService(Intent(context, CaptureService::class.java))
         }
     }

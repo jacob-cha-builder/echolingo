@@ -85,6 +85,8 @@ object Models {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _downloadState = MutableStateFlow(DownloadUiState())
     val downloadState: StateFlow<DownloadUiState> = _downloadState
+    private val _installedModels = MutableStateFlow<Set<SttModel>>(emptySet())
+    val installedModels: StateFlow<Set<SttModel>> = _installedModels
     private var activeJob: Job? = null
 
     fun specsFor(model: SttModel): List<Spec> = when (model) {
@@ -97,12 +99,20 @@ object Models {
     fun ready(context: Context, model: SttModel = Settings(context).sttModel): Boolean =
         specsFor(model).all { spec -> File(dir(context), spec.file).length() >= spec.minBytes }
 
+    fun refreshInstalled(context: Context) {
+        val appContext = context.applicationContext
+        scope.launch {
+            _installedModels.value = SttModel.entries.filterTo(HashSet()) { ready(appContext, it) }
+        }
+    }
+
     fun deleteAsrFiles(context: Context, model: SttModel) {
         val toDelete = when (model) {
             SttModel.ZIPFORMER_KO -> listOf(ENCODER, DECODER, JOINER, TOKENS)
             SttModel.SENSEVOICE -> listOf(SV_MODEL, SV_TOKENS)
         }
         toDelete.forEach { File(dir(context), it.file).delete() }
+        refreshInstalled(context)
     }
 
     /** Process-scoped download so switching tabs never cancels STT model downloads. */
@@ -123,6 +133,7 @@ object Models {
                     )
                 }
                 _downloadState.value = DownloadUiState(inProgress = false)
+                refreshInstalled(appContext)
             } catch (e: CancellationException) {
                 _downloadState.value = DownloadUiState(inProgress = false)
                 throw e
