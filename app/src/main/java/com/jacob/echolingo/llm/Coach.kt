@@ -281,7 +281,10 @@ class Coach(private val context: Context, private val settings: Settings) {
         }
 
         private fun splitIntoShortSentences(text: String, maxLen: Int): List<String> {
-            val rough = text.split(SENTENCE_SPLIT_REGEX).map { it.trim() }.filter { it.isNotEmpty() }
+            val rough = UtteranceFilter.splitAllSentences(text)
+                .flatMap { it.split(SENTENCE_SPLIT_REGEX) }
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
             val result = ArrayList<String>()
             for (part in rough) {
                 if (part.length <= maxLen) {

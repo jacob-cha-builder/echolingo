@@ -9,6 +9,18 @@ data class PatchNoteEntry(
 object PatchNotes {
     val HISTORY: List<PatchNoteEntry> = listOf(
         PatchNoteEntry(
+            version = "0.5.0",
+            title = "새 앱 아이콘 · 먼 목소리/저품질 차단 · 문장 완결 분리",
+            items = listOf(
+                "새 EchoLingo 앱 아이콘 적용 (모던 사운드웨이브 말풍선, 적응형/다크테마/알림 아이콘 지원)",
+                "먼 목소리 차단 게이트: 증폭 전 원본 음량(RMS)·피크·SNR을 측정해 멀리서 들리는 소리·울림 자동 제외",
+                "인식 품질 점수 필터(0.0~1.0): 단음절 파편·반복 오인식·발화 대비 글자 부족 등 저신뢰 인식 자동 차단",
+                "문장 완결 기준 자동 분리: 마침표 및 한국어 종결어미 기준으로 완결된 문장마다 깔끔하게 분리 저장",
+                "숨 고르기 이어붙이기: 문장 중간에 잠깐 멈춘 미완성 발화는 다음 발화와 자연스럽게 이어붙여 완결",
+                "수집 탭 하단에 '먼 목소리 차단' 및 '최소 인식 점수' 조절 슬라이더 추가",
+            ),
+        ),
+        PatchNoteEntry(
             version = "0.4.1",
             title = "앱 내 패치노트 지원",
             items = listOf(

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimal speech bubble outline + 5-bar soundwave for Android 13+ Material You themed icons -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,30 C40.75,30 30,39.85 30,52 C30,57.6 32.3,62.7 36.05,66.6 L33.2,74.8 C32.8,75.95 33.9,77.0 35.05,76.55 L44.4,72.95 C47.35,73.65 50.6,74 54,74 C67.25,74 78,64.15 78,52 C78,39.85 67.25,30 54,30 Z M54,35 C64.5,35 73,42.6 73,52 C73,61.4 64.5,69 54,69 C50.9,69 47.95,68.3 45.35,67.1 L43.9,66.45 L39.85,68.0 L41.15,64.25 L40.3,63.25 C36.95,60.15 35,56.25 35,52 C35,42.6 43.5,35 54,35 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M43,48 L43,56 C43,57.1 43.9,58 45,58 C46.1,58 47,57.1 47,56 L47,48 C47,46.9 46.1,46 45,46 C43.9,46 43,46.9 43,48 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M47.5,44.5 L47.5,59.5 C47.5,60.6 48.4,61.5 49.5,61.5 C50.6,61.5 51.5,60.6 51.5,59.5 L51.5,44.5 C51.5,43.4 50.6,42.5 49.5,42.5 C48.4,42.5 47.5,43.4 47.5,44.5 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M52,41.5 L52,62.5 C52,63.6 52.9,64.5 54,64.5 C55.1,64.5 56,63.6 56,62.5 L56,41.5 C56,40.4 55.1,39.5 54,39.5 C52.9,39.5 52,40.4 52,41.5 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M56.5,44.5 L56.5,59.5 C56.5,60.6 57.4,61.5 58.5,61.5 C59.6,61.5 60.5,60.6 60.5,59.5 L60.5,44.5 C60.5,43.4 59.6,42.5 58.5,42.5 C57.4,42.5 56.5,43.4 56.5,44.5 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M61,48 L61,56 C61,57.1 61.9,58 63,58 C64.1,58 65,57.1 65,56 L65,48 C65,46.9 64.1,46 63,46 C61.9,46 61,46.9 61,48 Z" />
+</vector>

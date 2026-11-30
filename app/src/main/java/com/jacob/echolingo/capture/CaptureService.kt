@@ -19,6 +19,7 @@ import androidx.core.content.IntentCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.jacob.echolingo.MainActivity
+import com.jacob.echolingo.R
 import com.jacob.echolingo.data.AppDatabase
 import com.jacob.echolingo.data.Settings
 import com.jacob.echolingo.data.Source
@@ -35,6 +36,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -44,12 +46,25 @@ import kotlin.math.abs
 
 class CaptureService : LifecycleService() {
 
+    private data class PendingFragment(
+        val text: String,
+        val source: String,
+        val lang: String,
+        val fromMedia: Boolean,
+        val updatedAt: Long,
+    )
+
     private var projection: MediaProjection? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var micJob: Job? = null
     private var playbackJob: Job? = null
     private var stoppedWithError = false
     private val asrLock = Mutex()
+    private val bufferLock = Mutex()
+    private var pendingMic: PendingFragment? = null
+    private var pendingMedia: PendingFragment? = null
+    private var micFlushJob: Job? = null
+    private var mediaFlushJob: Job? = null
     private var cachedVoiceprintVersion = -1
     private var cachedVoiceprint: FloatArray? = null
 
@@ -147,6 +162,8 @@ class CaptureService : LifecycleService() {
                 streamSpeechSegments(
                     record = micRecord(),
                     engine = engine,
+                    vadThreshold = 0.50f,
+                    minSilenceDuration = 0.55f,
                     isPaused = { studyMicPaused },
                     onLevel = { _micLevel.value = it },
                 ) { handleSegment(engine, it, fromMedia = false) }
@@ -168,6 +185,9 @@ class CaptureService : LifecycleService() {
     private fun stopMicCapture() {
         micJob?.cancel()
         micJob = null
+        micFlushJob?.cancel()
+        micFlushJob = null
+        flushPendingAsync(fromMedia = false)
         _micActive.value = false
         _micLevel.value = 0f
     }
@@ -211,6 +231,8 @@ class CaptureService : LifecycleService() {
                 streamSpeechSegments(
                     record = playbackRecord(mp),
                     engine = engine,
+                    vadThreshold = 0.40f,
+                    minSilenceDuration = 0.65f,
                     onLevel = { _mediaLevel.value = it },
                 ) { handleSegment(engine, it, fromMedia = true) }
             } catch (e: CancellationException) {
@@ -233,6 +255,9 @@ class CaptureService : LifecycleService() {
     private fun stopPlaybackCapture() {
         playbackJob?.cancel()
         playbackJob = null
+        mediaFlushJob?.cancel()
+        mediaFlushJob = null
+        flushPendingAsync(fromMedia = true)
         runCatching { projection?.stop() }
         projection = null
         _mediaActive.value = false
@@ -295,15 +320,24 @@ class CaptureService : LifecycleService() {
             return
         }
         val settings = Settings(this)
-        var utteranceToInsert: Utterance? = null
-        var nextStatus: String? = null
+        var acceptedText: String? = null
+        var acceptedSource = if (fromMedia) Source.MEDIA else Source.ME
+        var acceptedLang = "ko"
         var nextDebug: String? = null
+        val durationSec = samples.size.toFloat() / SAMPLE_RATE
 
         try {
-            // Boost quiet arm's-length microphone speech gently so ASR matches digital playback clarity.
+            // Measure raw loudness & SNR BEFORE any gain boost so distant/reverberant voices are rejected.
+            val rawAudio = UtteranceFilter.measureAudioQuality(samples)
             if (!fromMedia) {
+                val distantReason = UtteranceFilter.isTooDistant(rawAudio, settings.minMicRms)
+                if (distantReason != null) {
+                    _debugInfo.value = "제외: $distantReason"
+                    return
+                }
                 normalizeQuietMic(samples)
             }
+
             asrLock.withLock {
                 val (source, similarity) = if (fromMedia) {
                     Source.MEDIA to null
@@ -316,27 +350,41 @@ class CaptureService : LifecycleService() {
                     return@withLock
                 }
                 val t = engine.transcribe(samples)
-                if (!UtteranceFilter.isMeaningful(t.text)) {
-                    nextDebug = "짧은 말/추임새 제외: ${t.text.take(16)}"
+                if (t.text.isBlank()) return@withLock
+
+                val recScore = UtteranceFilter.scoreRecognition(
+                    text = t.text,
+                    durationSec = t.durationSec.takeIf { it > 0f } ?: durationSec,
+                    audio = rawAudio,
+                    fromMedia = fromMedia,
+                    speakerSimilarity = similarity,
+                )
+                if (recScore.score < settings.minRecognitionScore) {
+                    val why = recScore.reason?.let { " · $it" } ?: ""
+                    nextDebug = "인식 점수 낮음 제외 (${"%.2f".format(recScore.score)} < ${"%.2f".format(settings.minRecognitionScore)}$why)"
                     return@withLock
                 }
-                utteranceToInsert = Utterance(
-                    text = t.text,
-                    source = source,
-                    lang = t.lang,
-                    createdAt = System.currentTimeMillis(),
-                )
-                val prefix = if (fromMedia) "📺" else if (source == Source.ME) "🙋" else "👥"
-                nextStatus = "최근 수집: $prefix ${t.text.take(40)}"
-                nextDebug = if (similarity != null) {
-                    "화자 유사도 ${"%.2f".format(similarity)} · ${"%.1f".format(samples.size.toFloat() / SAMPLE_RATE)}초"
-                } else {
-                    "${if (fromMedia) "폰 소리" else "마이크"} · ${"%.1f".format(samples.size.toFloat() / SAMPLE_RATE)}초"
+
+                acceptedText = t.text
+                acceptedSource = source
+                acceptedLang = t.lang
+                nextDebug = buildString {
+                    append("인식 ${"%.2f".format(recScore.score)}")
+                    if (!fromMedia) append(" · 음량 ${"%.3f".format(rawAudio.speechRms)}")
+                    if (similarity != null) append(" · 화자 ${"%.2f".format(similarity)}")
+                    append(" · ${"%.1f".format(durationSec)}초")
                 }
             }
-            // DB write outside asrLock to keep ASR lock contention minimal.
-            utteranceToInsert?.let { AppDatabase.get(this).utterances().insert(it) }
-            nextStatus?.let { _status.value = it }
+
+            val text = acceptedText
+            if (text != null) {
+                ingestWithSentenceSplit(
+                    newText = text,
+                    source = acceptedSource,
+                    lang = acceptedLang,
+                    fromMedia = fromMedia,
+                )
+            }
             nextDebug?.let { _debugInfo.value = it }
         } catch (e: CancellationException) {
             throw e
@@ -347,14 +395,121 @@ class CaptureService : LifecycleService() {
         }
     }
 
+    /**
+     * Stitches brief mid-sentence pauses and splits immediately whenever a sentence completes,
+     * saving each complete sentence as its own clean Utterance row.
+     */
+    private suspend fun ingestWithSentenceSplit(
+        newText: String,
+        source: String,
+        lang: String,
+        fromMedia: Boolean,
+    ) {
+        val now = System.currentTimeMillis()
+        val toInsert = ArrayList<Utterance>()
+        var trailingToSchedule: PendingFragment? = null
+
+        bufferLock.withLock {
+            val prev = if (fromMedia) pendingMedia else pendingMic
+            val canMerge = prev != null &&
+                prev.source == source &&
+                (now - prev.updatedAt) <= SENTENCE_MERGE_WINDOW_MS &&
+                (prev.text.length + newText.length) <= 150
+
+            if (prev != null && !canMerge) {
+                if (UtteranceFilter.isMeaningful(prev.text)) {
+                    toInsert.add(Utterance(text = prev.text, source = prev.source, lang = prev.lang, createdAt = prev.updatedAt))
+                }
+            }
+
+            val combined = if (canMerge) "${prev.text} $newText" else newText
+            val split = UtteranceFilter.splitCompletedSentences(combined)
+
+            for (sentence in split.completed) {
+                if (UtteranceFilter.isMeaningful(sentence)) {
+                    toInsert.add(Utterance(text = sentence, source = source, lang = lang, createdAt = now))
+                }
+            }
+
+            val tail = split.trailingIncomplete?.trim().orEmpty()
+            val tailCompactLen = tail.count { it in '가'..'힣' || it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' }
+            val nextPending = when {
+                tail.isEmpty() -> null
+                tailCompactLen >= 38 -> {
+                    // Long enough clause without terminal ending: save immediately so nothing lags.
+                    if (UtteranceFilter.isMeaningful(tail)) {
+                        toInsert.add(Utterance(text = tail, source = source, lang = lang, createdAt = now))
+                    }
+                    null
+                }
+                else -> PendingFragment(tail, source, lang, fromMedia, now)
+            }
+
+            if (fromMedia) {
+                pendingMedia = nextPending
+                mediaFlushJob?.cancel()
+                mediaFlushJob = null
+            } else {
+                pendingMic = nextPending
+                micFlushJob?.cancel()
+                micFlushJob = null
+            }
+            trailingToSchedule = nextPending
+        }
+
+        if (toInsert.isNotEmpty()) {
+            val dao = AppDatabase.get(this).utterances()
+            for (u in toInsert) {
+                dao.insert(u)
+            }
+            val last = toInsert.last()
+            val prefix = if (fromMedia) "📺" else if (last.source == Source.ME) "🙋" else "👥"
+            val suffix = if (toInsert.size > 1) " (+${toInsert.size - 1}문장 분리)" else ""
+            _status.value = "최근 수집: $prefix ${last.text.take(36)}$suffix"
+        } else if (trailingToSchedule == null) {
+            _debugInfo.value = "짧은 말/추임새 제외: ${newText.take(16)}"
+        }
+
+        trailingToSchedule?.let { frag ->
+            val job = lifecycleScope.launch(Dispatchers.IO) {
+                delay(SENTENCE_FLUSH_DELAY_MS)
+                flushPending(fromMedia = frag.fromMedia, expectedUpdatedAt = frag.updatedAt)
+            }
+            if (fromMedia) mediaFlushJob = job else micFlushJob = job
+        }
+    }
+
+    private suspend fun flushPending(fromMedia: Boolean, expectedUpdatedAt: Long? = null) {
+        val frag = bufferLock.withLock {
+            val cur = if (fromMedia) pendingMedia else pendingMic
+            if (cur == null) return
+            if (expectedUpdatedAt != null && cur.updatedAt != expectedUpdatedAt) return
+            if (fromMedia) pendingMedia = null else pendingMic = null
+            cur
+        }
+        if (UtteranceFilter.isMeaningful(frag.text)) {
+            val u = Utterance(text = frag.text, source = frag.source, lang = frag.lang, createdAt = frag.updatedAt)
+            AppDatabase.get(this).utterances().insert(u)
+            val prefix = if (fromMedia) "📺" else if (u.source == Source.ME) "🙋" else "👥"
+            _status.value = "최근 수집: $prefix ${u.text.take(40)}"
+        }
+    }
+
+    private fun flushPendingAsync(fromMedia: Boolean) {
+        shutdownScope.launch {
+            runCatching { flushPending(fromMedia) }
+        }
+    }
+
     private fun normalizeQuietMic(samples: FloatArray) {
         var peak = 0f
         for (s in samples) {
             val a = abs(s)
             if (a > peak) peak = a
         }
-        if (peak in 0.015f..0.35f) {
-            val gain = (0.55f / peak).coerceAtMost(4.0f)
+        // Only gently lift already-close speech; distant weak audio is rejected before reaching here.
+        if (peak in 0.06f..0.38f) {
+            val gain = (0.55f / peak).coerceAtMost(2.2f)
             for (i in samples.indices) {
                 samples[i] = (samples[i] * gain).coerceIn(-1f, 1f)
             }
@@ -404,7 +559,7 @@ class CaptureService : LifecycleService() {
             else -> "EchoLingo 수집 중 (마이크)"
         }
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setSmallIcon(R.drawable.ic_stat_echolingo)
             .setContentTitle(title)
             .setContentText("말소리를 텍스트로만 저장하고 오디오는 바로 폐기합니다")
             .setOngoing(true)
@@ -415,6 +570,8 @@ class CaptureService : LifecycleService() {
     companion object {
         private const val CHANNEL_ID = "capture"
         private const val NOTIFICATION_ID = 1
+        private const val SENTENCE_MERGE_WINDOW_MS = 5_500L
+        private const val SENTENCE_FLUSH_DELAY_MS = 4_500L
         private const val EXTRA_CODE = "projection_code"
         private const val EXTRA_DATA = "projection_data"
         private const val ACTION_START_MIC = "com.jacob.echolingo.START_MIC"

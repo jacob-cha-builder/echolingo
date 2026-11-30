@@ -116,6 +116,8 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
 
     var meOnly by remember { mutableStateOf(settings.meOnly) }
     var threshold by remember { mutableFloatStateOf(settings.speakerThreshold) }
+    var minMicRms by remember { mutableFloatStateOf(settings.minMicRms) }
+    var minRecScore by remember { mutableFloatStateOf(settings.minRecognitionScore) }
     var hasVoiceprint by remember { mutableStateOf(settings.voiceprint != null) }
     var message by remember { mutableStateOf<String?>(null) }
 
@@ -645,11 +647,32 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
             }
         }
 
-        // 6. Mic speaker filter & voiceprint enrollment
+        // 6. Mic distance, recognition quality & speaker filter
         item {
             HorizontalDivider()
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("마이크 화자 필터", style = MaterialTheme.typography.titleMedium)
+                Text("마이크 거리 · 인식 품질 · 화자 필터", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "먼 목소리 차단 (최소 음량 ${"%.3f".format(minMicRms)} · 높을수록 가까운 목소리만 수집)",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Slider(
+                    value = minMicRms,
+                    onValueChange = { minMicRms = it },
+                    onValueChangeFinished = { settings.minMicRms = minMicRms },
+                    valueRange = 0.008f..0.065f,
+                )
+                Text(
+                    "최소 인식 점수 ${"%.2f".format(minRecScore)} (파편·반복·저신뢰 인식 제외)",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Slider(
+                    value = minRecScore,
+                    onValueChange = { minRecScore = it },
+                    onValueChangeFinished = { settings.minRecognitionScore = minRecScore },
+                    valueRange = 0.40f..0.85f,
+                )
+                HorizontalDivider()
                 ToggleRow("내 목소리만 남기기", "마이크 수집 시 내 목소리만 저장 (목소리 등록 필요)", meOnly) {
                     meOnly = it
                     settings.meOnly = it

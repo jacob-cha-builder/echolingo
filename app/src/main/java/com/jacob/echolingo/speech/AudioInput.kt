@@ -78,11 +78,13 @@ fun playbackRecord(projection: MediaProjection): AudioRecord = AudioRecord.Build
 suspend fun streamSpeechSegments(
     record: AudioRecord,
     engine: SpeechEngine,
+    vadThreshold: Float = 0.45f,
+    minSilenceDuration: Float = 0.60f,
     isPaused: () -> Boolean = { false },
     onLevel: (Float) -> Unit = {},
     onSegment: suspend (FloatArray) -> Unit,
 ) = withContext(Dispatchers.IO) {
-    val vad = engine.newVad()
+    val vad = engine.newVad(threshold = vadThreshold, minSilenceDuration = minSilenceDuration)
     val readBuf = ShortArray(VAD_WINDOW_SIZE * 2)
     val vadWindow = FloatArray(VAD_WINDOW_SIZE)
     var vadFilled = 0

@@ -1,19 +1,318 @@
 package com.jacob.echolingo.data
 
+import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.sqrt
 
 /**
- * Filters out meaningless/short ASR noise, clusters repeated utterances so frequently spoken
- * ideas get prioritized, and checks fuzzy structural similarity between English patterns.
+ * Filters out distant/low-confidence/short ASR noise, splits utterances at completed sentence
+ * boundaries, clusters repeated utterances so frequently spoken ideas get prioritized, and checks
+ * fuzzy structural similarity between English patterns.
  */
 object UtteranceFilter {
     private val MULTI_SPACE = Regex("""\s+""")
     private val NON_WORD_KO_EN = Regex("""[^가-힣a-zA-Z0-9\s]""")
+    private val LONE_JAMO_REGEX = Regex("""[ㄱ-ㅎㅏ-ㅣ]""")
+    private val FOREIGN_CJK_REGEX = Regex("""[\u4E00-\u9FFF\u3040-\u30FF]""")
     private val REPEATED_CHAR = Regex("""^(.)\1{2,}$""")
+    private val REPEATED_BIGRAM_LOOP = Regex("""(.{2,4})\1{2,}""")
+    private val TERMINAL_PUNCT_REGEX = Regex("""[.!?。]+$""")
     private val FILLER_ONLY = Regex(
         """^(음+|어+|아+|응+|네+|예+|야+|헐+|오+|우+|에+|와+|으+|흠+|뭐+|글쎄|잠깐|잠시만|아니|그래|그냥|진짜|정말|아네|네네|응응|어어|음음|아이고|에이|아이|어머|오케이|알았어|알겠어|괜찮아|고마워|미안해|감사합니다|안녕하세요|여보세요|좋아요|맞아요|그렇구나|그렇죠|그니까|그러니까|근데|그래서|그러면|왜냐면|있잖아|저기|일단|막|좀|되게|완전|그게|이거|저거|뭐야|뭔데|어디|언제|누구|왜요|네에|아하|오호|허허|하하|히히|호호|ㅋㅋ+|ㅎㅎ+|ㅠㅠ+|ㅜㅜ+)$""",
         RegexOption.IGNORE_CASE,
     )
+
+    // Unambiguous Korean sentence-final endings (종결어미) for punctuation-free ASR output.
+    private val KO_SENTENCE_ENDINGS = listOf(
+        // Formal / polite (longer suffixes first)
+        "겠습니다", "었습니다", "았습니다", "였습니다", "습니다", "습니까", "읍니다", "입니다", "합니다", "됩니다", "갑니다", "옵니다", "봅니다", "줍니다", "니다",
+        "겠어요", "었어요", "았어요", "였어요", "있어요", "없어요", "같아요", "싶어요",
+        "잖아요", "거든요", "인가요", "할까요", "을까요", "볼까요", "줄까요",
+        "을게요", "할게요", "갈게요", "볼게요", "줄게요", "올게요", "낼게요", "게요",
+        "주세요", "하세요", "보세요", "드세요", "오세요", "가세요", "세요", "셔요",
+        "어요", "아요", "여요", "해요", "돼요", "래요", "네요", "군요", "나요", "까요", "가요", "지요", "예요", "에요", "죠",
+        // Casual spoken completed endings
+        "겠어", "었어", "았어", "였어", "했어", "됐어", "갔어", "왔어", "봤어", "줬어", "났어", "졌어", "쳤어", "탔어",
+        "있어", "없어", "같아", "싶어", "좋아", "싫어", "맞아", "몰라", "알아",
+        "잖아", "거든", "구나", "더라", "더라고", "말이야", "아니야", "거야", "건가", "인가",
+        "한다", "했다", "된다", "됐다", "있다", "없다", "같다", "싶다", "는다", "간다", "온다", "본다", "준다",
+        "할게", "갈게", "볼게", "줄게", "올게", "할래", "갈래", "볼래", "먹을래", "할까", "을까",
+        "하네", "되네", "있네", "없네", "생각해", "기억해", "이해해", "부탁해", "미안해", "고마워", "괜찮아",
+    )
+
+    // Korean auxiliary verbs that frequently attach after -어/-아 (do NOT split before these).
+    private val KO_AUXILIARY_PREFIXES = listOf(
+        "가지고", "갖고", "보여", "보이", "줘", "줄", "주세", "주지", "주더", "주네", "주었",
+        "봐", "봤", "볼", "보지", "보네", "버렸", "버려", "버릴", "치웠", "놨", "뒀", "놓", "두",
+        "대", "댔", "먹었", "있어", "있었", "있네", "있지", "있는", "싶어", "싶었", "싶은", "서", "도", "야", "요",
+    )
+
+    // Trailing words/endings that strongly indicate the user is still mid-sentence.
+    private val KO_INCOMPLETE_ENDINGS = listOf(
+        "다가", "면서", "는데", "는데도", "니까", "으니까", "어서", "아서", "해서", "지만", "려고", "으려고", "도록",
+        "으면", "면", "거나", "든지", "인데", "인데도", "하고", "이고", "고",
+        "근데", "그래서", "그리고", "그러면", "그런데", "왜냐면", "왜냐하면", "만약", "만약에", "혹시", "일단", "그냥", "약간", "좀",
+    )
+
+    data class AudioMetrics(
+        val speechRms: Float,
+        val noiseFloorRms: Float,
+        val peak: Float,
+        val snrRatio: Float,
+    )
+
+    data class RecognitionScore(
+        val score: Float,
+        val reason: String? = null,
+    )
+
+    data class SentenceSplitResult(
+        val completed: List<String>,
+        val trailingIncomplete: String?,
+    )
+
+    /** Measures raw microphone loudness & speech-to-noise contrast BEFORE any gain normalization. */
+    fun measureAudioQuality(samples: FloatArray): AudioMetrics {
+        if (samples.isEmpty()) return AudioMetrics(0f, 0f, 0f, 0f)
+        val frameSize = 512
+        val frameCount = max(1, samples.size / frameSize)
+        val frameRms = FloatArray(frameCount)
+        var peak = 0f
+
+        for (f in 0 until frameCount) {
+            val start = f * frameSize
+            val end = minOf(samples.size, start + frameSize)
+            var sumSq = 0.0
+            for (i in start until end) {
+                val v = samples[i]
+                val a = abs(v)
+                if (a > peak) peak = a
+                sumSq += (v * v).toDouble()
+            }
+            frameRms[f] = sqrt(sumSq / max(1, end - start)).toFloat()
+        }
+        frameRms.sort()
+        val noiseIdx = ((frameCount - 1) * 0.15f).toInt().coerceIn(0, frameCount - 1)
+        val noiseFloor = frameRms[noiseIdx]
+        val topStart = ((frameCount - 1) * 0.60f).toInt().coerceIn(0, frameCount - 1)
+        var topSum = 0f
+        var topCount = 0
+        for (i in topStart until frameCount) {
+            topSum += frameRms[i]
+            topCount++
+        }
+        val speechRms = if (topCount > 0) topSum / topCount else frameRms.last()
+        val snr = speechRms / (noiseFloor + 0.002f)
+        return AudioMetrics(
+            speechRms = speechRms,
+            noiseFloorRms = noiseFloor,
+            peak = peak,
+            snrRatio = snr,
+        )
+    }
+
+    /** Returns a human-readable rejection reason if a mic segment sounds too distant/reverberant. */
+    fun isTooDistant(metrics: AudioMetrics, minMicRms: Float): String? {
+        if (metrics.speechRms < minMicRms) {
+            return "먼 목소리/음량 부족 (${"%.3f".format(metrics.speechRms)} < ${"%.3f".format(minMicRms)})"
+        }
+        val minPeak = (minMicRms * 2.4f).coerceAtLeast(0.055f)
+        if (metrics.peak < minPeak) {
+            return "피크 음량 부족 (${"%.3f".format(metrics.peak)} < ${"%.3f".format(minPeak)})"
+        }
+        if (metrics.snrRatio < 1.55f && metrics.speechRms < minMicRms * 1.8f) {
+            return "주변 소음/울림 과다 (SNR ${"%.1f".format(metrics.snrRatio)})"
+        }
+        return null
+    }
+
+    /**
+     * Computes a composite 0.0..1.0 recognition confidence score combining ASR linguistic coherence
+     * (speech rate, fragmentation, repetition loops, stray scripts) and acoustic proximity/SNR.
+     */
+    fun scoreRecognition(
+        text: String,
+        durationSec: Float,
+        audio: AudioMetrics?,
+        fromMedia: Boolean,
+        speakerSimilarity: Float? = null,
+    ): RecognitionScore {
+        val cleaned = text.replace(MULTI_SPACE, " ").trim()
+        if (cleaned.isEmpty()) return RecognitionScore(0f, "빈 인식")
+        if (LONE_JAMO_REGEX.containsMatchIn(cleaned)) return RecognitionScore(0.15f, "자모 깨짐")
+        if (FOREIGN_CJK_REGEX.containsMatchIn(cleaned)) return RecognitionScore(0.15f, "외국어 오인식")
+
+        val stripped = cleaned.replace(NON_WORD_KO_EN, "").replace(MULTI_SPACE, " ").trim()
+        val compact = stripped.replace(" ", "")
+        if (compact.length < 4) return RecognitionScore(0.20f, "너무 짧음")
+
+        var textScore = 1.0f
+        var topReason: String? = null
+        fun penalize(amount: Float, reason: String) {
+            textScore -= amount
+            if (topReason == null) topReason = reason
+        }
+
+        // 1. Speech rate sanity (muffled distant speech often yields 1-2 chars over 3-5 seconds, or CTC bursts).
+        if (durationSec >= 1.2f) {
+            val cps = compact.length.toFloat() / durationSec
+            when {
+                cps < 1.4f -> penalize(0.42f, "발화 대비 텍스트 부족")
+                cps < 2.1f -> penalize(0.20f, "인식 밀도 낮음")
+                cps > 15.5f -> penalize(0.38f, "과다 출력 오인식")
+            }
+        }
+
+        // 2. Fragmentation (distant noise often decodes into disconnected 1-char Korean syllables).
+        val tokens = stripped.split(' ').filter { it.isNotBlank() }
+        if (tokens.size >= 4) {
+            val singleRatio = tokens.count { it.length == 1 }.toFloat() / tokens.size
+            when {
+                singleRatio >= 0.65f -> penalize(0.45f, "단음절 파편 오인식")
+                singleRatio >= 0.50f -> penalize(0.22f, "문장 파편화")
+            }
+        }
+
+        // 3. Repetition loop hallucination ("어 어 어", "그게 그게 그게", "가가가가").
+        if (REPEATED_BIGRAM_LOOP.containsMatchIn(compact)) {
+            penalize(0.42f, "반복 음절 오인식")
+        } else if (tokens.size >= 4) {
+            var maxRun = 1
+            var run = 1
+            for (i in 1 until tokens.size) {
+                if (tokens[i].equals(tokens[i - 1], ignoreCase = true)) {
+                    run++
+                    if (run > maxRun) maxRun = run
+                } else {
+                    run = 1
+                }
+            }
+            val uniqueRatio = tokens.map { it.lowercase() }.toSet().size.toFloat() / tokens.size
+            if (maxRun >= 3 || (tokens.size >= 5 && uniqueRatio < 0.45f)) {
+                penalize(0.42f, "반복 단어 오인식")
+            }
+        }
+
+        // 4. Excessive non-word symbols/punctuation noise.
+        val totalNoSpace = cleaned.replace(" ", "").length
+        if (totalNoSpace > 0) {
+            val symbolRatio = (totalNoSpace - compact.length).toFloat() / totalNoSpace
+            if (symbolRatio > 0.35f) penalize(0.25f, "기호 잡음 과다")
+        }
+
+        textScore = textScore.coerceIn(0f, 1f)
+
+        // Blend acoustic proximity score for microphone audio (media playback is clean digital PCM).
+        val combined = if (!fromMedia && audio != null) {
+            val rmsScore = ((audio.speechRms - 0.012f) / 0.045f).coerceIn(0f, 1f)
+            val snrScore = ((audio.snrRatio - 1.3f) / 3.5f).coerceIn(0f, 1f)
+            val audioScore = 0.60f * rmsScore + 0.40f * snrScore
+            if (audioScore < 0.40f && topReason == null) topReason = "먼 목소리/약한 신호"
+            var blended = textScore * 0.65f + audioScore * 0.35f
+            if (textScore < 0.45f) blended = minOf(blended, textScore)
+            if (speakerSimilarity != null && speakerSimilarity < 0.45f) {
+                blended -= 0.12f
+                if (topReason == null) topReason = "화자 불일치"
+            }
+            blended
+        } else {
+            textScore
+        }
+
+        return RecognitionScore(combined.coerceIn(0f, 1f), topReason)
+    }
+
+    /** Returns true if the text ends at a natural sentence completion (punctuation or Korean 종결어미). */
+    fun isCompleteSentence(raw: String): Boolean {
+        val text = raw.replace(MULTI_SPACE, " ").trim()
+        if (text.isEmpty()) return false
+        if (TERMINAL_PUNCT_REGEX.containsMatchIn(text)) return true
+        val words = text.split(' ').filter { it.isNotBlank() }
+        val lastWord = words.lastOrNull()?.trimEnd(',', ';', ':') ?: return false
+        if (lastWord.length < 2) return false
+        if (KO_INCOMPLETE_ENDINGS.any { lastWord == it || (lastWord.length > it.length && lastWord.endsWith(it)) }) {
+            return false
+        }
+        return endsWithKoreanSentenceEnding(lastWord)
+    }
+
+    /**
+     * Splits raw transcribed text at every completed sentence boundary (punctuation or Korean 종결어미).
+     * Completed sentences go into [SentenceSplitResult.completed]; any unfinished trailing clause goes
+     * into [SentenceSplitResult.trailingIncomplete] so CaptureService can stitch it with the next breath.
+     */
+    fun splitCompletedSentences(raw: String): SentenceSplitResult {
+        val normalized = raw.replace(MULTI_SPACE, " ").trim()
+        if (normalized.isEmpty()) return SentenceSplitResult(emptyList(), null)
+
+        val completed = ArrayList<String>()
+        val words = normalized.split(' ').filter { it.isNotBlank() }
+        val buf = ArrayList<String>()
+
+        fun currentCompactLen(): Int =
+            buf.sumOf { w -> w.count { it in '가'..'힣' || it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' } }
+
+        for (i in words.indices) {
+            val word = words[i]
+            buf.add(word)
+            val nextWord = words.getOrNull(i + 1)
+
+            // 1. Explicit sentence punctuation (skip numeric decimals like "3.5").
+            val hasTerminalPunct = TERMINAL_PUNCT_REGEX.containsMatchIn(word) &&
+                !(word.endsWith('.') && word.dropLast(1).all { it.isDigit() })
+            if (hasTerminalPunct) {
+                val sentence = buf.joinToString(" ").trim()
+                if (sentence.isNotEmpty()) completed.add(sentence)
+                buf.clear()
+                continue
+            }
+
+            // 2. Punctuation-free Korean sentence-final ending followed by a new clause.
+            if (nextWord != null && currentCompactLen() >= 5) {
+                val cleanWord = word.trimEnd(',', ';', ':')
+                val cleanNext = nextWord.trimStart('"', '\'', '(')
+                val nextIsAuxiliary = KO_AUXILIARY_PREFIXES.any { cleanNext.startsWith(it) }
+                if (!nextIsAuxiliary && endsWithKoreanSentenceEnding(cleanWord)) {
+                    val remainingCompactLen = words.subList(i + 1, words.size)
+                        .sumOf { w -> w.count { it in '가'..'힣' || it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' } }
+                    if (remainingCompactLen >= 3) {
+                        val sentence = buf.joinToString(" ").trim()
+                        if (sentence.isNotEmpty()) completed.add(sentence)
+                        buf.clear()
+                    }
+                }
+            }
+        }
+
+        val tail = buf.joinToString(" ").trim()
+        if (tail.isEmpty()) {
+            return SentenceSplitResult(completed, null)
+        }
+        return if (isCompleteSentence(tail)) {
+            completed.add(tail)
+            SentenceSplitResult(completed, null)
+        } else {
+            SentenceSplitResult(completed, tail)
+        }
+    }
+
+    /** Convenience helper returning all split sentences (completed + trailing) for offline preprocessing. */
+    fun splitAllSentences(raw: String): List<String> {
+        val res = splitCompletedSentences(raw)
+        return buildList {
+            addAll(res.completed)
+            res.trailingIncomplete?.takeIf { it.isNotBlank() }?.let { add(it) }
+        }
+    }
+
+    private fun endsWithKoreanSentenceEnding(word: String): Boolean {
+        if (word.length < 2) return false
+        val lastChar = word.last()
+        if (lastChar !in '가'..'힣') return false
+        return KO_SENTENCE_ENDINGS.any { ending ->
+            word.length >= ending.length && word.endsWith(ending)
+        }
+    }
 
     private val CONTRACTIONS = listOf(
         "shouldn't" to "should not",
