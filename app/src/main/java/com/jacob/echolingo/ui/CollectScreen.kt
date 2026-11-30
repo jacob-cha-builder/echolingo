@@ -15,6 +15,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -23,6 +24,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
@@ -72,6 +76,7 @@ import com.jacob.echolingo.speech.Models
 import com.jacob.echolingo.speech.SttModel
 import com.jacob.echolingo.speech.VoiceEnrollment
 import com.jacob.echolingo.update.AppUpdater
+import com.jacob.echolingo.update.PatchNotes
 import com.jacob.echolingo.work.PatternWorker
 import kotlinx.coroutines.launch
 import java.time.Instant
@@ -142,10 +147,16 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    val versionName = remember { AppUpdater.currentVersion(context) }
+    var showPatchNotes by remember { mutableStateOf(false) }
+
     LaunchedEffect(Unit) {
         AppUpdater.checkIfNeeded(context)
         Models.refreshInstalled(context)
         LocalLlmModels.refreshInstalled(context)
+        if (versionName.isNotBlank() && settings.lastSeenVersion != versionName) {
+            showPatchNotes = true
+        }
     }
     LaunchedEffect(enrollState.inProgress) {
         if (!enrollState.inProgress) {
@@ -203,12 +214,21 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
         }
     }
 
+    if (showPatchNotes) {
+        PatchNotesDialog(
+            currentVersion = versionName,
+            onDismiss = {
+                if (versionName.isNotBlank()) settings.lastSeenVersion = versionName
+                showPatchNotes = false
+            },
+        )
+    }
+
     LazyColumn(
         Modifier.padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item {
-            val versionName = remember { AppUpdater.currentVersion(context) }
             Row(
                 Modifier.fillMaxWidth().padding(top = 16.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -216,14 +236,18 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
             ) {
                 Text("말소리 수집", style = MaterialTheme.typography.titleLarge)
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (versionName.isNotBlank()) {
-                        Text("v$versionName", style = MaterialTheme.typography.labelMedium)
+                    TextButton(
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        onClick = { showPatchNotes = true },
+                    ) {
+                        Text(if (versionName.isNotBlank()) "v$versionName 패치노트" else "패치노트")
                     }
                     TextButton(
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                         enabled = !updateState.checking && !updateState.downloading,
                         onClick = { AppUpdater.check(context, silent = false) },
                     ) {
-                        Text(if (updateState.checking) "확인 중…" else "업데이트 확인")
+                        Text(if (updateState.checking) "확인 중…" else "업데이트")
                     }
                 }
             }
@@ -241,7 +265,14 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                         if (availableUpdate != null) {
                             Text("새 버전 ${availableUpdate.tag} 사용 가능", style = MaterialTheme.typography.titleSmall)
                             if (availableUpdate.notes.isNotBlank()) {
-                                Text(availableUpdate.notes.take(240), style = MaterialTheme.typography.bodySmall)
+                                Column(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 220.dp)
+                                        .verticalScroll(rememberScrollState()),
+                                ) {
+                                    Text(availableUpdate.notes, style = MaterialTheme.typography.bodySmall)
+                                }
                             }
                             if (updateState.downloading) {
                                 val mbInfo = if (updateState.totalMb > 0f) {
@@ -782,4 +813,60 @@ private fun ToggleRow(
         }
         Switch(checked = checked, enabled = enabled, onCheckedChange = onChange)
     }
+}
+
+@Composable
+private fun PatchNotesDialog(
+    currentVersion: String,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("패치노트")
+                if (currentVersion.isNotBlank()) {
+                    Text(
+                        "현재 설치 버전: v$currentVersion",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                PatchNotes.HISTORY.forEachIndexed { index, entry ->
+                    val isCurrent = entry.version == currentVersion
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = if (isCurrent) "v${entry.version} (현재) · ${entry.title}" else "v${entry.version} · ${entry.title}",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                        )
+                        entry.items.forEach { bullet ->
+                            Text(
+                                text = "• $bullet",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                    if (index < PatchNotes.HISTORY.lastIndex) {
+                        HorizontalDivider()
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("확인")
+            }
+        },
+    )
 }

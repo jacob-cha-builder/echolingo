@@ -1,0 +1,62 @@
+package com.jacob.echolingo.update
+
+data class PatchNoteEntry(
+    val version: String,
+    val title: String,
+    val items: List<String>,
+)
+
+object PatchNotes {
+    val HISTORY: List<PatchNoteEntry> = listOf(
+        PatchNoteEntry(
+            version = "0.4.1",
+            title = "앱 내 패치노트 지원",
+            items = listOf(
+                "수집 탭 상단에 '패치노트' 버튼 추가 및 업데이트 후 첫 실행 시 변경사항 자동 안내",
+                "업데이트 알림 카드에서 릴리즈 패치노트 전체 표시 (240자 잘림 해제)",
+            ),
+        ),
+        PatchNoteEntry(
+            version = "0.4.0",
+            title = "오늘의 10패턴 캐싱 · 순수 로컬 AI · 화면 꺼짐 수집",
+            items = listOf(
+                "오늘의 10패턴 하루 캐싱(0ms 즉시 로드) + 1회독/2회독 반복 연습 + 즉시 말하기 체크",
+                "자유 말하기 질문 사전 캐싱으로 0ms 즉시 시작",
+                "반복해서 하는 말 자동 클러스터링 & 집중 강화(🔥 ×N) + 유사 패턴 중복 회피",
+                "0.7초 미만·짧은 추임새 수집 차단 + 원탭 '잡음 정리' 버튼",
+                "패턴화 중 수집 문장 삭제 잠금(🔒) + 실시간 진행률/로딩 UI",
+                "구글 클라우드 API 제거 → 100% 온디바이스 로컬 AI 전용",
+                "화면 꺼짐·앱 닫기 후에도 마이크 수집 유지 (WakeLock + START_STICKY + 배터리 제한 해제)",
+                "KV 캐시 1536 축소, 출력 토큰 최적화, 메인 스레드 디스크 I/O 제거, STT 가변 멀티스레드",
+            ),
+        ),
+        PatchNoteEntry(
+            version = "0.3.0",
+            title = "로컬 LLM 안정성 · 품질 안전장치",
+            items = listOf(
+                "로컬 모드 자동 패턴화 버그 해결 + 발화 단위 커밋 + 3회 실패 시 자동 보류",
+                "GPU 폴백 무한 재로딩 수정, SIGSEGV 크래시 방어, 90초 유휴 자동 RAM 해제",
+                "단일 발화 1-shot 추출 + 결정론적 코드 검증기(길이·슬롯·근거·예문 매칭)",
+                "작은 마이크 음성 자동 증폭 + 무음 에너지 게이트 + SenseVoice 잡음 태그 필터",
+                "로컬 LLM 폰 소리 포함 / 충전 중 자동 패턴화 토글 추가",
+            ),
+        ),
+        PatchNoteEntry(
+            version = "0.2.6",
+            title = "Gemma 4 E2B 10문장 실측 튜닝",
+            items = listOf(
+                "번역 우선 스키마로 100% strict JSON 달성 및 패턴 다양성 개선",
+                "소형 모델 중복 역복사 방지 및 temperature 최적화",
+            ),
+        ),
+        PatchNoteEntry(
+            version = "0.2.5",
+            title = "GitHub Releases 원클릭 업데이트",
+            items = listOf(
+                "독립 마이크/폰 소리 ON/OFF 스위치 및 실시간 음량 미터",
+                "온디바이스 STT(SenseVoice / Zipformer) 및 LiteRT-LM(Gemma 4 / Qwen3) 다운로드 지원",
+                "앱 내 업데이트 확인 및 원클릭 APK 설치 기능 추가",
+            ),
+        ),
+    )
+}

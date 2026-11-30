@@ -75,6 +75,10 @@ class Settings(context: Context) {
         get() = prefs.getBoolean("mic_keep_running", false)
         set(v) = prefs.edit().putBoolean("mic_keep_running", v).apply()
 
+    var lastSeenVersion: String
+        get() = prefs.getString("last_seen_version", "") ?: ""
+        set(v) = prefs.edit().putString("last_seen_version", v).apply()
+
     companion object {
         @Volatile
         var voiceprintVersion: Int = 0
