@@ -9,6 +9,18 @@ data class PatchNoteEntry(
 object PatchNotes {
     val HISTORY: List<PatchNoteEntry> = listOf(
         PatchNoteEntry(
+            version = "0.5.1",
+            title = "한국어 인식 품질 대폭 개선 · Whisper Turbo 추가",
+            items = listOf(
+                "Whisper Large-v3-Turbo (최고 정확도) 및 Whisper Small 온디바이스 STT 모델 추가",
+                "SenseVoice 한국어 고정(language=\"ko\") 적용으로 중국어/일본어 오인식 대폭 개선",
+                "마이크 경로를 VOICE_RECOGNITION + 하드웨어 노이즈 억제(NoiseSuppressor)로 개선",
+                "380ms 프리롤 버퍼 + 앞뒤 무음 패딩으로 문장 첫·끝 음절 잘림 해결",
+                "수집 중에도 '목소리 다시 등록' 버튼 항상 활성화 (10초간 마이크 자동 일시중지 후 재개)",
+                "앱 업데이트 설치 완료 후 기존 캐시 APK 자동 정리",
+            ),
+        ),
+        PatchNoteEntry(
             version = "0.5.0",
             title = "새 앱 아이콘 · 먼 목소리/저품질 차단 · 문장 완결 분리",
             items = listOf(

@@ -61,7 +61,30 @@ object AppUpdater {
     fun checkIfNeeded(context: Context) {
         if (autoChecked) return
         autoChecked = true
+        cleanupInstalledApks(context)
         check(context, silent = true)
+    }
+
+    /** Deletes any cached update APK whose version is already installed (or older) to reclaim storage. */
+    fun cleanupInstalledApks(context: Context) {
+        val appContext = context.applicationContext
+        val current = currentVersion(appContext)
+        if (current.isBlank()) return
+        scope.launch {
+            val dir = File(appContext.cacheDir, "updates")
+            if (!dir.isDirectory) return@launch
+            val versionRegex = Regex("""v?(\d+(?:\.\d+)+)""")
+            dir.listFiles()?.forEach { file ->
+                if (file.name.endsWith(".part", ignoreCase = true)) {
+                    file.delete()
+                } else if (file.name.endsWith(".apk", ignoreCase = true)) {
+                    val v = versionRegex.find(file.name)?.groupValues?.getOrNull(1)
+                    if (v == null || !isNewer(v, current)) {
+                        file.delete()
+                    }
+                }
+            }
+        }
     }
 
     fun check(context: Context, silent: Boolean = false) {

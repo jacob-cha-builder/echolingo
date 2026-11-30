@@ -49,12 +49,12 @@ class Settings(context: Context) {
         set(v) = prefs.edit().putFloat("speaker_threshold", v.coerceIn(0.3f, 0.8f)).apply()
 
     var minMicRms: Float
-        get() = prefs.getFloat("min_mic_rms", 0.024f).coerceIn(0.008f, 0.065f)
-        set(v) = prefs.edit().putFloat("min_mic_rms", v.coerceIn(0.008f, 0.065f)).apply()
+        get() = prefs.getFloat("min_mic_rms", 0.016f).coerceIn(0.005f, 0.060f)
+        set(v) = prefs.edit().putFloat("min_mic_rms", v.coerceIn(0.005f, 0.060f)).apply()
 
     var minRecognitionScore: Float
-        get() = prefs.getFloat("min_recognition_score", 0.62f).coerceIn(0.40f, 0.85f)
-        set(v) = prefs.edit().putFloat("min_recognition_score", v.coerceIn(0.40f, 0.85f)).apply()
+        get() = prefs.getFloat("min_recognition_score", 0.58f).coerceIn(0.35f, 0.85f)
+        set(v) = prefs.edit().putFloat("min_recognition_score", v.coerceIn(0.35f, 0.85f)).apply()
 
     var voiceprint: FloatArray?
         get() {

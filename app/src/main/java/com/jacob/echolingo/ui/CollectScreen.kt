@@ -15,6 +15,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -85,7 +87,7 @@ import java.time.format.DateTimeFormatter
 
 private val TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("MM/dd HH:mm")
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun CollectScreen(db: AppDatabase, settings: Settings) {
     val context = LocalContext.current
@@ -113,6 +115,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
 
     var sttModel by remember { mutableStateOf(settings.sttModel) }
     val modelsReady = sttModel in installedStt
+    val voiceEnrollReady = installedStt.isNotEmpty() || remember(installedStt) { Models.voiceEnrollReady(context) }
 
     var meOnly by remember { mutableStateOf(settings.meOnly) }
     var threshold by remember { mutableFloatStateOf(settings.speakerThreshold) }
@@ -602,7 +605,10 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
             HorizontalDivider()
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("음성 인식 모델 (온디바이스 STT)", style = MaterialTheme.typography.titleMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     SttModel.entries.forEach { m ->
                         val ready = m in installedStt
                         FilterChip(
@@ -660,7 +666,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                     value = minMicRms,
                     onValueChange = { minMicRms = it },
                     onValueChangeFinished = { settings.minMicRms = minMicRms },
-                    valueRange = 0.008f..0.065f,
+                    valueRange = 0.005f..0.060f,
                 )
                 Text(
                     "최소 인식 점수 ${"%.2f".format(minRecScore)} (파편·반복·저신뢰 인식 제외)",
@@ -670,7 +676,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                     value = minRecScore,
                     onValueChange = { minRecScore = it },
                     onValueChangeFinished = { settings.minRecognitionScore = minRecScore },
-                    valueRange = 0.40f..0.85f,
+                    valueRange = 0.35f..0.85f,
                 )
                 HorizontalDivider()
                 ToggleRow("내 목소리만 남기기", "마이크 수집 시 내 목소리만 저장 (목소리 등록 필요)", meOnly) {
@@ -686,15 +692,22 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                     LinearProgressIndicator(progress = { enrollState.progress }, modifier = Modifier.fillMaxWidth())
                 } else {
                     OutlinedButton(
-                        enabled = modelsReady && !running,
+                        enabled = voiceEnrollReady,
                         onClick = {
                             message = null
                             withMic { VoiceEnrollment.start(context, seconds = 10) }
                         },
                     ) { Text(if (hasVoiceprint) "목소리 다시 등록" else "내 목소리 등록 (10초)") }
-                    if (running) {
-                        Text("수집을 중지한 뒤 목소리를 등록할 수 있습니다.", style = MaterialTheme.typography.bodySmall)
-                    }
+                    Text(
+                        if (!voiceEnrollReady) {
+                            "음성 모델을 먼저 내려받으면 목소리를 등록할 수 있습니다."
+                        } else if (micActive) {
+                            "수집 중에도 바로 등록할 수 있어요 (10초간 마이크 수집 자동 일시중지 후 재개)"
+                        } else {
+                            "언제든 내 목소리를 다시 등록해 화자 판별 정확도를 높일 수 있어요."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
                 Text("화자 판별 기준 ${"%.2f".format(threshold)} (높을수록 엄격)", style = MaterialTheme.typography.bodySmall)
                 Slider(

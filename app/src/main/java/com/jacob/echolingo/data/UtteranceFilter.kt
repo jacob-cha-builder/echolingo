@@ -17,6 +17,10 @@ object UtteranceFilter {
     private val REPEATED_CHAR = Regex("""^(.)\1{2,}$""")
     private val REPEATED_BIGRAM_LOOP = Regex("""(.{2,4})\1{2,}""")
     private val TERMINAL_PUNCT_REGEX = Regex("""[.!?。]+$""")
+    private val WHISPER_PHANTOM_REGEX = Regex(
+        """^(시청\s*해\s*주셔서\s*감사합니다|구독과?\s*좋아요|좋아요와?\s*구독|MBC\s*뉴스|KBS\s*뉴스|SBS\s*뉴스|YTN\s*뉴스|한글\s*자막|자막\s*제공|이\s*영상은|thank\s+you\s+for\s+watching|please\s+subscribe)[.!?\s]*$""",
+        RegexOption.IGNORE_CASE,
+    )
     private val FILLER_ONLY = Regex(
         """^(음+|어+|아+|응+|네+|예+|야+|헐+|오+|우+|에+|와+|으+|흠+|뭐+|글쎄|잠깐|잠시만|아니|그래|그냥|진짜|정말|아네|네네|응응|어어|음음|아이고|에이|아이|어머|오케이|알았어|알겠어|괜찮아|고마워|미안해|감사합니다|안녕하세요|여보세요|좋아요|맞아요|그렇구나|그렇죠|그니까|그러니까|근데|그래서|그러면|왜냐면|있잖아|저기|일단|막|좀|되게|완전|그게|이거|저거|뭐야|뭔데|어디|언제|누구|왜요|네에|아하|오호|허허|하하|히히|호호|ㅋㅋ+|ㅎㅎ+|ㅠㅠ+|ㅜㅜ+)$""",
         RegexOption.IGNORE_CASE,
@@ -116,11 +120,11 @@ object UtteranceFilter {
         if (metrics.speechRms < minMicRms) {
             return "먼 목소리/음량 부족 (${"%.3f".format(metrics.speechRms)} < ${"%.3f".format(minMicRms)})"
         }
-        val minPeak = (minMicRms * 2.4f).coerceAtLeast(0.055f)
+        val minPeak = (minMicRms * 2.0f).coerceAtLeast(0.038f)
         if (metrics.peak < minPeak) {
             return "피크 음량 부족 (${"%.3f".format(metrics.peak)} < ${"%.3f".format(minPeak)})"
         }
-        if (metrics.snrRatio < 1.55f && metrics.speechRms < minMicRms * 1.8f) {
+        if (metrics.snrRatio < 1.45f && metrics.speechRms < minMicRms * 1.6f) {
             return "주변 소음/울림 과다 (SNR ${"%.1f".format(metrics.snrRatio)})"
         }
         return null
@@ -139,6 +143,7 @@ object UtteranceFilter {
     ): RecognitionScore {
         val cleaned = text.replace(MULTI_SPACE, " ").trim()
         if (cleaned.isEmpty()) return RecognitionScore(0f, "빈 인식")
+        if (WHISPER_PHANTOM_REGEX.matches(cleaned)) return RecognitionScore(0.10f, "유튜브 자막 환각")
         if (LONE_JAMO_REGEX.containsMatchIn(cleaned)) return RecognitionScore(0.15f, "자모 깨짐")
         if (FOREIGN_CJK_REGEX.containsMatchIn(cleaned)) return RecognitionScore(0.15f, "외국어 오인식")
 

@@ -8,6 +8,7 @@ import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTransducerModelConfig
+import com.k2fsa.sherpa.onnx.OfflineWhisperModelConfig
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
@@ -50,7 +51,39 @@ class SpeechEngine private constructor(private val context: Context) {
 
     private fun buildRecognizer(model: SttModel): OfflineRecognizer {
         val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+        val featureDim = if (model == SttModel.WHISPER_TURBO) 128 else 80
         val modelConfig = when (model) {
+            SttModel.WHISPER_TURBO -> OfflineModelConfig(
+                whisper = OfflineWhisperModelConfig(
+                    encoder = Models.path(context, Models.WHISPER_TURBO_ENC),
+                    decoder = Models.path(context, Models.WHISPER_TURBO_DEC),
+                    language = "ko",
+                    task = "transcribe",
+                    tailPaddings = 1000,
+                ),
+                tokens = Models.path(context, Models.WHISPER_TURBO_TOKENS),
+                numThreads = threads,
+            )
+            SttModel.WHISPER_SMALL -> OfflineModelConfig(
+                whisper = OfflineWhisperModelConfig(
+                    encoder = Models.path(context, Models.WHISPER_SMALL_ENC),
+                    decoder = Models.path(context, Models.WHISPER_SMALL_DEC),
+                    language = "ko",
+                    task = "transcribe",
+                    tailPaddings = 1000,
+                ),
+                tokens = Models.path(context, Models.WHISPER_SMALL_TOKENS),
+                numThreads = threads,
+            )
+            SttModel.SENSEVOICE -> OfflineModelConfig(
+                senseVoice = OfflineSenseVoiceModelConfig(
+                    model = Models.path(context, Models.SV_MODEL),
+                    language = "ko",
+                    useInverseTextNormalization = true,
+                ),
+                tokens = Models.path(context, Models.SV_TOKENS),
+                numThreads = threads,
+            )
             SttModel.ZIPFORMER_KO -> OfflineModelConfig(
                 transducer = OfflineTransducerModelConfig(
                     encoder = Models.path(context, Models.ENCODER),
@@ -61,19 +94,10 @@ class SpeechEngine private constructor(private val context: Context) {
                 modelType = "transducer",
                 numThreads = threads,
             )
-            SttModel.SENSEVOICE -> OfflineModelConfig(
-                senseVoice = OfflineSenseVoiceModelConfig(
-                    model = Models.path(context, Models.SV_MODEL),
-                    language = "auto",
-                    useInverseTextNormalization = true,
-                ),
-                tokens = Models.path(context, Models.SV_TOKENS),
-                numThreads = threads,
-            )
         }
         return OfflineRecognizer(
             config = OfflineRecognizerConfig(
-                featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
+                featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = featureDim),
                 modelConfig = modelConfig,
             ),
         )
@@ -117,12 +141,18 @@ class SpeechEngine private constructor(private val context: Context) {
         val durationSec = samples.size.toFloat() / SAMPLE_RATE
         val (recognizer, model) = getRecognizer()
         val stream = recognizer.createStream()
+        // Pad 200ms leading + 300ms trailing silence so first/last Korean syllables aren't swallowed.
+        val leadPad = (SAMPLE_RATE * 2) / 10
+        val trailPad = (SAMPLE_RATE * 3) / 10
+        val padded = FloatArray(leadPad + samples.size + trailPad)
+        samples.copyInto(padded, destinationOffset = leadPad)
         try {
-            stream.acceptWaveform(samples, SAMPLE_RATE)
+            stream.acceptWaveform(padded, SAMPLE_RATE)
             recognizer.decode(stream)
             val r = recognizer.getResult(stream)
             return formatTranscript(model, r.text, r.tokens, r.lang, r.event, durationSec)
         } finally {
+            padded.fill(0f)
             stream.release()
         }
     }
@@ -181,6 +211,13 @@ class SpeechEngine private constructor(private val context: Context) {
             detectedEvent: String,
             durationSec: Float,
         ): Transcript {
+            if (model == SttModel.WHISPER_TURBO || model == SttModel.WHISPER_SMALL) {
+                val cleaned = text
+                    .replace(SPECIAL_TAG_REGEX, " ")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+                return Transcript(cleaned, "ko", tokenCount = tokens.size, durationSec = durationSec)
+            }
             if (model == SttModel.SENSEVOICE) {
                 val eventNorm = detectedEvent.replace("<|", "").replace("|>", "").trim().lowercase()
                 if (eventNorm in NON_SPEECH_EVENTS) return Transcript("", durationSec = durationSec)

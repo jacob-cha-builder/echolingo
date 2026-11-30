@@ -162,8 +162,9 @@ class CaptureService : LifecycleService() {
                 streamSpeechSegments(
                     record = micRecord(),
                     engine = engine,
-                    vadThreshold = 0.50f,
-                    minSilenceDuration = 0.55f,
+                    vadThreshold = 0.42f,
+                    minSilenceDuration = 0.60f,
+                    useNoiseSuppressor = true,
                     isPaused = { studyMicPaused },
                     onLevel = { _micLevel.value = it },
                 ) { handleSegment(engine, it, fromMedia = false) }
@@ -507,9 +508,9 @@ class CaptureService : LifecycleService() {
             val a = abs(s)
             if (a > peak) peak = a
         }
-        // Only gently lift already-close speech; distant weak audio is rejected before reaching here.
-        if (peak in 0.06f..0.38f) {
-            val gain = (0.55f / peak).coerceAtMost(2.2f)
+        // Lift close speech gently to optimal STT level; distant weak audio is already rejected before here.
+        if (peak in 0.035f..0.45f) {
+            val gain = (0.65f / peak).coerceAtMost(3.0f)
             for (i in samples.indices) {
                 samples[i] = (samples[i] * gain).coerceIn(-1f, 1f)
             }

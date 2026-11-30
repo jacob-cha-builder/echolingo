@@ -24,21 +24,33 @@ enum class SttModel(
     val description: String,
     val sizeHint: String,
 ) {
+    WHISPER_TURBO(
+        id = "whisper_turbo",
+        label = "Whisper Turbo (최고 정확도)",
+        description = "OpenAI Large-v3-Turbo 한국어 고정 · 구어체·문장부호·한영 혼용 최강",
+        sizeHint = "약 1.0GB",
+    ),
+    WHISPER_SMALL(
+        id = "whisper_small",
+        label = "Whisper Small (정확·균형)",
+        description = "Whisper 다국어 소형 · SenseVoice보다 한국어 구어체 안정적",
+        sizeHint = "약 375MB",
+    ),
     SENSEVOICE(
         id = "sensevoice",
-        label = "SenseVoice 한·영 혼용 (추천)",
-        description = "한국어·영어·외래어 인식 우수, 구어체/잡음에 강함",
+        label = "SenseVoice (빠름·한국어 고정)",
+        description = "매우 빠르고 가벼움 · 한국어(ko) 고정 모드로 오인식 대폭 감소",
         sizeHint = "약 260MB",
     ),
     ZIPFORMER_KO(
         id = "zipformer_ko",
-        label = "Zipformer 한국어 (가벼움)",
-        description = "가장 가볍고 배터리 소모가 적음 (한국어 전용)",
+        label = "Zipformer (초경량)",
+        description = "가장 가볍고 배터리 소모가 적음 (정확도는 상대적으로 낮음)",
         sizeHint = "약 110MB",
     );
 
     companion object {
-        fun fromId(id: String?): SttModel = entries.firstOrNull { it.id == id } ?: ZIPFORMER_KO
+        fun fromId(id: String?): SttModel = entries.firstOrNull { it.id == id } ?: SENSEVOICE
     }
 }
 
@@ -59,6 +71,10 @@ object Models {
         "https://huggingface.co/k2-fsa/sherpa-onnx-zipformer-korean-2024-06-24/resolve/main"
     private const val SENSEVOICE_ASR =
         "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main"
+    private const val WHISPER_SMALL_ASR =
+        "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/main"
+    private const val WHISPER_TURBO_ASR =
+        "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-turbo/resolve/main"
     private const val MAX_REDIRECTS = 10
 
     val VAD = Spec(
@@ -78,9 +94,19 @@ object Models {
     val JOINER = Spec("ko-joiner.int8.onnx", "$KOREAN_ASR/joiner-epoch-99-avg-1.int8.onnx", minBytes = 100_000L)
     val TOKENS = Spec("ko-tokens.txt", "$KOREAN_ASR/tokens.txt", minBytes = 1_000L)
 
-    // SenseVoice Multilingual (Korean + English + etc.)
+    // SenseVoice Multilingual (locked to Korean)
     val SV_MODEL = Spec("sensevoice-int8.onnx", "$SENSEVOICE_ASR/model.int8.onnx", minBytes = 100_000_000L)
     val SV_TOKENS = Spec("sensevoice-tokens.txt", "$SENSEVOICE_ASR/tokens.txt", minBytes = 50_000L)
+
+    // Whisper Small (multilingual int8, ~375 MB)
+    val WHISPER_SMALL_ENC = Spec("whisper-small-encoder.int8.onnx", "$WHISPER_SMALL_ASR/small-encoder.int8.onnx", minBytes = 80_000_000L)
+    val WHISPER_SMALL_DEC = Spec("whisper-small-decoder.int8.onnx", "$WHISPER_SMALL_ASR/small-decoder.int8.onnx", minBytes = 150_000_000L)
+    val WHISPER_SMALL_TOKENS = Spec("whisper-small-tokens.txt", "$WHISPER_SMALL_ASR/small-tokens.txt", minBytes = 500_000L)
+
+    // Whisper Large-v3-Turbo (multilingual int8, ~1.03 GB, 128 mel bins)
+    val WHISPER_TURBO_ENC = Spec("whisper-turbo-encoder.int8.onnx", "$WHISPER_TURBO_ASR/turbo-encoder.int8.onnx", minBytes = 500_000_000L)
+    val WHISPER_TURBO_DEC = Spec("whisper-turbo-decoder.int8.onnx", "$WHISPER_TURBO_ASR/turbo-decoder.int8.onnx", minBytes = 250_000_000L)
+    val WHISPER_TURBO_TOKENS = Spec("whisper-turbo-tokens.txt", "$WHISPER_TURBO_ASR/turbo-tokens.txt", minBytes = 500_000L)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _downloadState = MutableStateFlow(DownloadUiState())
@@ -90,9 +116,14 @@ object Models {
     private var activeJob: Job? = null
 
     fun specsFor(model: SttModel): List<Spec> = when (model) {
-        SttModel.ZIPFORMER_KO -> listOf(VAD, SPEAKER, ENCODER, DECODER, JOINER, TOKENS)
+        SttModel.WHISPER_TURBO -> listOf(VAD, SPEAKER, WHISPER_TURBO_ENC, WHISPER_TURBO_DEC, WHISPER_TURBO_TOKENS)
+        SttModel.WHISPER_SMALL -> listOf(VAD, SPEAKER, WHISPER_SMALL_ENC, WHISPER_SMALL_DEC, WHISPER_SMALL_TOKENS)
         SttModel.SENSEVOICE -> listOf(VAD, SPEAKER, SV_MODEL, SV_TOKENS)
+        SttModel.ZIPFORMER_KO -> listOf(VAD, SPEAKER, ENCODER, DECODER, JOINER, TOKENS)
     }
+
+    fun voiceEnrollReady(context: Context): Boolean =
+        listOf(VAD, SPEAKER).all { spec -> File(dir(context), spec.file).length() >= spec.minBytes }
 
     fun path(context: Context, spec: Spec): String = File(dir(context), spec.file).absolutePath
 
@@ -108,8 +139,10 @@ object Models {
 
     fun deleteAsrFiles(context: Context, model: SttModel) {
         val toDelete = when (model) {
-            SttModel.ZIPFORMER_KO -> listOf(ENCODER, DECODER, JOINER, TOKENS)
+            SttModel.WHISPER_TURBO -> listOf(WHISPER_TURBO_ENC, WHISPER_TURBO_DEC, WHISPER_TURBO_TOKENS)
+            SttModel.WHISPER_SMALL -> listOf(WHISPER_SMALL_ENC, WHISPER_SMALL_DEC, WHISPER_SMALL_TOKENS)
             SttModel.SENSEVOICE -> listOf(SV_MODEL, SV_TOKENS)
+            SttModel.ZIPFORMER_KO -> listOf(ENCODER, DECODER, JOINER, TOKENS)
         }
         toDelete.forEach { File(dir(context), it.file).delete() }
         refreshInstalled(context)
