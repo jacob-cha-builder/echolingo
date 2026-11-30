@@ -31,6 +31,10 @@ private val FORMAT = AudioFormat.Builder()
     .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
     .build()
 
+// Skip Silero VAD ONNX inference during prolonged pure silence / DRM-muted 0-frames (~1s hangover).
+private const val SILENCE_RMS_THRESHOLD = 0.0035f
+private const val SILENCE_HANGOVER_FRAMES = 32
+
 private fun bufferBytes(): Int {
     val min = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
     return maxOf(min, SAMPLE_RATE * 2)
@@ -67,14 +71,14 @@ fun playbackRecord(projection: MediaProjection): AudioRecord = AudioRecord.Build
     .ensureInitialized("폰 소리 캡처")
 
 /**
- * Captures PCM audio, accumulates exact `VAD_WINDOW_SIZE` (512-sample) frames for Silero VAD,
- * and dispatches speech segments asynchronously so ASR inference never stalls `record.read()`.
- *
- * Privacy invariant: audio stays in memory only and is dropped after `onSegment`.
+ * Captures PCM audio, skips ONNX VAD during prolonged digital silence, accumulates exact
+ * `VAD_WINDOW_SIZE` (512-sample) frames for Silero VAD, and dispatches segments asynchronously
+ * so ASR inference never stalls `record.read()`.
  */
 suspend fun streamSpeechSegments(
     record: AudioRecord,
     engine: SpeechEngine,
+    isPaused: () -> Boolean = { false },
     onLevel: (Float) -> Unit = {},
     onSegment: suspend (FloatArray) -> Unit,
 ) = withContext(Dispatchers.IO) {
@@ -82,8 +86,12 @@ suspend fun streamSpeechSegments(
     val readBuf = ShortArray(VAD_WINDOW_SIZE * 2)
     val vadWindow = FloatArray(VAD_WINDOW_SIZE)
     var vadFilled = 0
-    val segments = Channel<FloatArray>(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-    // Calling record.stop() on cancellation immediately unblocks a waiting record.read().
+    var activeHangover = 0
+    val segments = Channel<FloatArray>(
+        capacity = 16,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        onUndeliveredElement = { it.fill(0f) },
+    )
     val cancelHandle = coroutineContext[Job]?.invokeOnCompletion {
         runCatching { record.stop() }
     }
@@ -106,11 +114,33 @@ suspend fun streamSpeechSegments(
                     }
                     if (n == 0) continue
 
+                    if (isPaused()) {
+                        onLevel(0f)
+                        vadFilled = 0
+                        activeHangover = 0
+                        continue
+                    }
+
                     var sumSq = 0.0
                     for (i in 0 until n) {
                         val s = readBuf[i] / 32768f
                         sumSq += (s * s).toDouble()
-                        vadWindow[vadFilled++] = s
+                    }
+                    val rms = sqrt(sumSq / n).toFloat()
+                    onLevel((rms * 4f).coerceIn(0f, 1f))
+
+                    if (rms >= SILENCE_RMS_THRESHOLD) {
+                        activeHangover = SILENCE_HANGOVER_FRAMES
+                    } else if (activeHangover > 0) {
+                        activeHangover--
+                    } else {
+                        // Prolonged digital silence: skip VAD inference to save CPU/battery.
+                        vadFilled = 0
+                        continue
+                    }
+
+                    for (i in 0 until n) {
+                        vadWindow[vadFilled++] = readBuf[i] / 32768f
                         if (vadFilled == VAD_WINDOW_SIZE) {
                             vad.acceptWaveform(vadWindow)
                             vadFilled = 0
@@ -121,11 +151,18 @@ suspend fun streamSpeechSegments(
                             }
                         }
                     }
-                    val rms = sqrt(sumSq / n).toFloat()
-                    onLevel((rms * 4f).coerceIn(0f, 1f))
                 }
             } finally {
                 onLevel(0f)
+                // Flush any trailing speech segment cleanly if stopping normally.
+                runCatching {
+                    vad.flush()
+                    while (!vad.empty()) {
+                        val segment = vad.front().samples
+                        vad.pop()
+                        segments.trySend(segment)
+                    }
+                }
                 segments.close()
                 consumer.cancel()
             }
@@ -155,6 +192,7 @@ suspend fun enrollVoice(context: Context, seconds: Int, onProgress: (Float) -> U
         val cancelHandle = coroutineContext[Job]?.invokeOnCompletion {
             runCatching { record.stop() }
         }
+        var all: FloatArray? = null
         record.startRecording()
         try {
             while (total < target) {
@@ -184,22 +222,29 @@ suspend fun enrollVoice(context: Context, seconds: Int, onProgress: (Float) -> U
                 speech += vad.front().samples
                 vad.pop()
             }
+
+            val joined = FloatArray(speech.sumOf { it.size })
+            all = joined
+            var offset = 0
+            for (s in speech) {
+                s.copyInto(joined, offset)
+                offset += s.size
+            }
+            require(joined.size >= SAMPLE_RATE * 3) { "말소리가 충분하지 않아요. 조용한 곳에서 계속 말하며 다시 시도하세요." }
+            val embedding = engine.embed(joined)
+            require(embedding.isNotEmpty()) { "목소리 특징을 추출하지 못했어요. 다시 시도하세요." }
+            embedding
         } finally {
             cancelHandle?.dispose()
+            readBuf.fill(0)
+            vadWindow.fill(0f)
+            speech.forEach { it.fill(0f) }
+            speech.clear()
+            all?.fill(0f)
             runCatching { record.stop() }
             runCatching { record.release() }
             runCatching { vad.release() }
         }
-        val all = FloatArray(speech.sumOf { it.size })
-        var offset = 0
-        for (s in speech) {
-            s.copyInto(all, offset)
-            offset += s.size
-        }
-        require(all.size >= SAMPLE_RATE * 3) { "말소리가 충분하지 않아요. 조용한 곳에서 계속 말하며 다시 시도하세요." }
-        val embedding = engine.embed(all)
-        require(embedding.isNotEmpty()) { "목소리 특징을 추출하지 못했어요. 다시 시도하세요." }
-        embedding
     }
 
 data class EnrollUiState(

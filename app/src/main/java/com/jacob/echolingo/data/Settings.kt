@@ -27,7 +27,10 @@ class Settings(context: Context) {
             }
             val legacy = prefs.getString(KEY_API_LEGACY, null)?.trim().orEmpty()
             if (legacy.isNotEmpty()) {
-                apiKey = legacy
+                // Migrate legacy plaintext key if Keystore succeeds.
+                ApiKeyCipher.encrypt(legacy)?.let { enc ->
+                    prefs.edit().putString(KEY_API_ENCRYPTED, enc).remove(KEY_API_LEGACY).apply()
+                }
             }
             return legacy
         }
@@ -38,11 +41,8 @@ class Settings(context: Context) {
                 return
             }
             val encrypted = ApiKeyCipher.encrypt(trimmed)
-            if (encrypted != null) {
-                prefs.edit().putString(KEY_API_ENCRYPTED, encrypted).remove(KEY_API_LEGACY).apply()
-            } else {
-                prefs.edit().putString(KEY_API_LEGACY, trimmed).remove(KEY_API_ENCRYPTED).apply()
-            }
+                ?: throw IllegalStateException("Android Keystore 암호화에 실패해 API 키를 저장할 수 없습니다.")
+            prefs.edit().putString(KEY_API_ENCRYPTED, encrypted).remove(KEY_API_LEGACY).apply()
         }
 
     var model: String
@@ -65,7 +65,26 @@ class Settings(context: Context) {
 
     var localLlmUseGpu: Boolean
         get() = prefs.getBoolean("local_llm_gpu", true)
-        set(v) = prefs.edit().putBoolean("local_llm_gpu", v).apply()
+        set(v) {
+            prefs.edit().putBoolean("local_llm_gpu", v).apply()
+            if (v) gpuDisabledByCrash = false
+        }
+
+    var localIncludeMedia: Boolean
+        get() = prefs.getBoolean("local_include_media", true)
+        set(v) = prefs.edit().putBoolean("local_include_media", v).apply()
+
+    var localChargingOnly: Boolean
+        get() = prefs.getBoolean("local_charging_only", true)
+        set(v) = prefs.edit().putBoolean("local_charging_only", v).apply()
+
+    var gpuInitInProgress: Boolean
+        get() = prefs.getBoolean("gpu_init_in_progress", false)
+        set(v) = prefs.edit().putBoolean("gpu_init_in_progress", v).commit().let {}
+
+    var gpuDisabledByCrash: Boolean
+        get() = prefs.getBoolean("gpu_disabled_by_crash", false)
+        set(v) = prefs.edit().putBoolean("gpu_disabled_by_crash", v).apply()
 
     var meOnly: Boolean
         get() = prefs.getBoolean("me_only", false)
@@ -95,6 +114,7 @@ class Settings(context: Context) {
                 editor.putString("voiceprint", v.joinToString(","))
             }
             editor.apply()
+            voiceprintVersion++
         }
 
     var notificationPermissionAsked: Boolean
@@ -129,6 +149,10 @@ class Settings(context: Context) {
         private const val KEY_API_LEGACY = "api_key"
         private const val KEY_API_ENCRYPTED = "api_key_enc"
         private const val KEY_CACHED_MODELS = "cached_models"
+
+        @Volatile
+        var voiceprintVersion: Int = 0
+            private set
     }
 }
 
@@ -139,6 +163,7 @@ private object ApiKeyCipher {
     private const val TAG_BITS = 128
     private const val PREFIX = "v1:"
 
+    @Synchronized
     private fun secretKey(): SecretKey {
         val ks = KeyStore.getInstance(PROVIDER).apply { load(null) }
         (ks.getKey(ALIAS, null) as? SecretKey)?.let { return it }

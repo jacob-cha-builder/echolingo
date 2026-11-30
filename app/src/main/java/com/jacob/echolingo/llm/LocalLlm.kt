@@ -1,5 +1,6 @@
 package com.jacob.echolingo.llm
 
+import android.app.ActivityManager
 import android.content.Context
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Content
@@ -8,12 +9,14 @@ import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.SamplerConfig
+import com.jacob.echolingo.data.Settings
 import com.jacob.echolingo.speech.Models
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -39,6 +42,7 @@ data class LocalLlmPreset(
     val fileName: String,
     val sizeHint: String,
     val minBytes: Long,
+    val isQwen3: Boolean = false,
 ) {
     val downloadUrl: String get() = "https://huggingface.co/$repo/resolve/main/$fileName"
 }
@@ -73,6 +77,7 @@ object LocalLlmModels {
             fileName = "Qwen3_1.7B.litertlm",
             sizeHint = "약 1.2GB",
             minBytes = 300_000_000L,
+            isQwen3 = true,
         ),
         LocalLlmPreset(
             id = "qwen3_4b",
@@ -82,6 +87,7 @@ object LocalLlmModels {
             fileName = "qwen3_4b_mixed_int4.litertlm",
             sizeHint = "약 2.5GB",
             minBytes = 500_000_000L,
+            isQwen3 = true,
         ),
         LocalLlmPreset(
             id = "gemma4_e4b",
@@ -113,9 +119,13 @@ object LocalLlmModels {
         return fileFor(context, id).length() >= preset.minBytes
     }
 
-    fun delete(context: Context, id: String) {
-        LocalLlmEngine.unloadIfMatching(fileFor(context, id).absolutePath)
-        fileFor(context, id).delete()
+    /** Returns false if the model is currently downloading or actively running inference. */
+    fun delete(context: Context, id: String): Boolean {
+        val state = _downloadState.value
+        if (state.inProgress && state.targetId == id) return false
+        val file = fileFor(context, id)
+        if (!LocalLlmEngine.unloadIfMatching(file.absolutePath)) return false
+        return !file.exists() || file.delete()
     }
 
     fun startDownload(context: Context, preset: LocalLlmPreset) {
@@ -155,11 +165,25 @@ object LocalLlmModels {
 }
 
 object LocalLlmEngine {
+    private const val MAX_NUM_TOKENS = 2048
+    private const val IDLE_UNLOAD_MS = 90_000L
+    private const val MIN_AVAIL_MEM_BYTES = 1_100L * 1024L * 1024L
+
     private val lock = Mutex()
+    private val idleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var idleJob: Job? = null
+
     private var cachedEngine: Engine? = null
     private var cachedPath: String? = null
-    private var cachedGpu: Boolean = false
+    private var cachedRequestedGpu: Boolean = false
+    private var activeGpu: Boolean = false
+    @Volatile
+    private var gpuFailedThisSession: Boolean = false
+    @Volatile
+    private var pendingUnload: Boolean = false
+
     private val THINK_BLOCK_REGEX = Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE)
+    private val UNCLOSED_THINK_REGEX = Regex("""<think>[\s\S]*$""", RegexOption.IGNORE_CASE)
 
     suspend fun complete(
         context: Context,
@@ -168,102 +192,179 @@ object LocalLlmEngine {
         system: String,
         user: String,
         json: Boolean = false,
+        maxOutputTokens: Int = 768,
     ): String = withContext(Dispatchers.IO) {
+        val appContext = context.applicationContext
         val preset = LocalLlmModels.presetById(modelId)
-        val modelFile = LocalLlmModels.fileFor(context, preset.id)
+        val modelFile = LocalLlmModels.fileFor(appContext, preset.id)
         require(modelFile.length() >= preset.minBytes) {
             "로컬 모델(${preset.displayName})이 아직 내려받아지지 않았어요. 수집 탭에서 먼저 다운로드하세요."
         }
 
+        idleJob?.cancel()
         lock.withLock {
-            val engine = getOrInitEngine(context.applicationContext, modelFile.absolutePath, preferGpu)
-            val fullSystem = if (json) {
-                "$system\nIMPORTANT: Output valid raw JSON only. Do not wrap in explanations or thinking tags."
-            } else {
-                system
-            }
-            val conversationConfig = ConversationConfig(
-                systemInstruction = Contents.of(fullSystem),
-                samplerConfig = SamplerConfig(
-                    topK = 40,
-                    topP = 0.9,
-                    temperature = if (json) 0.3 else 0.6,
-                ),
-                maxOutputToken = 2048,
-            )
-            engine.createConversation(conversationConfig).use { conversation ->
-                val reply = conversation.sendMessage(user)
-                val rawText = reply.contents.contents
-                    .filterIsInstance<Content.Text>()
-                    .joinToString("") { it.text }
-                    .ifBlank { reply.toString() }
-                val cleaned = rawText
-                    .replace(THINK_BLOCK_REGEX, "")
-                    .trim()
-                check(cleaned.isNotBlank()) { "로컬 모델 응답이 비어 있어요" }
-                cleaned
+            pendingUnload = false
+            try {
+                val engine = getOrInitEngine(appContext, modelFile.absolutePath, preferGpu)
+                val fullSystem = if (json) {
+                    "$system\nIMPORTANT: Output valid raw JSON only. No markdown fences or extra text."
+                } else {
+                    system
+                }
+                // Suppress Qwen3 thinking blocks so output token budget is spent on the answer.
+                val effectiveUser = if (preset.isQwen3) "/no_think\n$user" else user
+                val conversationConfig = ConversationConfig(
+                    systemInstruction = Contents.of(fullSystem),
+                    samplerConfig = SamplerConfig(
+                        topK = 20,
+                        topP = 0.9,
+                        temperature = if (json) 0.15 else 0.5,
+                    ),
+                    maxOutputToken = maxOutputTokens,
+                )
+                engine.createConversation(conversationConfig).use { conversation ->
+                    val reply = conversation.sendMessage(effectiveUser)
+                    val rawText = reply.contents.contents
+                        .filterIsInstance<Content.Text>()
+                        .joinToString("") { it.text }
+                        .ifBlank { reply.toString() }
+                    val cleaned = rawText
+                        .replace(THINK_BLOCK_REGEX, "")
+                        .replace(UNCLOSED_THINK_REGEX, "")
+                        .trim()
+                    check(cleaned.isNotBlank()) { "로컬 모델 응답이 비어 있어요" }
+                    cleaned
+                }
+            } finally {
+                if (pendingUnload) {
+                    pendingUnload = false
+                    closeLocked()
+                } else {
+                    scheduleIdleUnload()
+                }
             }
         }
     }
 
     private fun getOrInitEngine(appContext: Context, path: String, preferGpu: Boolean): Engine {
+        val settings = Settings(appContext)
+        // If a previous GPU initialization crashed the process with SIGSEGV, auto-disable GPU.
+        if (settings.gpuInitInProgress) {
+            settings.gpuInitInProgress = false
+            settings.gpuDisabledByCrash = true
+            gpuFailedThisSession = true
+        }
+        val effectiveWantGpu = preferGpu && !gpuFailedThisSession && !settings.gpuDisabledByCrash
+
         val current = cachedEngine
-        if (current != null && cachedPath == path && cachedGpu == preferGpu && current.isInitialized()) {
+        if (current != null && cachedPath == path && cachedRequestedGpu == effectiveWantGpu && current.isInitialized()) {
             return current
         }
         closeLocked()
+        ensureEnoughMemory(appContext)
 
         val cacheDir = File(appContext.cacheDir, "litert_lm").apply { mkdirs() }.absolutePath
 
-        if (preferGpu) {
-            val gpuResult = runCatching {
+        if (effectiveWantGpu) {
+            var gpuEngine: Engine? = null
+            settings.gpuInitInProgress = true
+            val gpuOk = try {
                 val cfg = EngineConfig(
                     modelPath = path,
                     backend = Backend.GPU(),
-                    maxNumTokens = 4096,
+                    maxNumTokens = MAX_NUM_TOKENS,
                     cacheDir = cacheDir,
                 )
-                Engine(cfg).apply { initialize() }
+                gpuEngine = Engine(cfg).apply { initialize() }
+                true
+            } catch (_: Throwable) {
+                runCatching { gpuEngine?.close() }
+                gpuEngine = null
+                gpuFailedThisSession = true
+                false
+            } finally {
+                settings.gpuInitInProgress = false
             }
-            gpuResult.getOrNull()?.let { engine ->
-                cachedEngine = engine
+            if (gpuOk && gpuEngine != null) {
+                cachedEngine = gpuEngine
                 cachedPath = path
-                cachedGpu = true
-                return engine
+                cachedRequestedGpu = true
+                activeGpu = true
+                return gpuEngine
             }
         }
 
         val cpuCfg = EngineConfig(
             modelPath = path,
             backend = Backend.CPU(),
-            maxNumTokens = 4096,
+            maxNumTokens = MAX_NUM_TOKENS,
             cacheDir = cacheDir,
         )
-        val engine = Engine(cpuCfg).apply { initialize() }
-        cachedEngine = engine
+        var cpuEngine: Engine? = null
+        try {
+            cpuEngine = Engine(cpuCfg).apply { initialize() }
+        } catch (t: Throwable) {
+            runCatching { cpuEngine?.close() }
+            throw t
+        }
+        cachedEngine = cpuEngine
         cachedPath = path
-        cachedGpu = false
-        return engine
+        // Match effectiveWantGpu after fallback so next call reuses CPU engine instead of reloading!
+        cachedRequestedGpu = false
+        activeGpu = false
+        return cpuEngine
     }
 
-    fun unload() {
+    private fun ensureEnoughMemory(appContext: Context) {
+        val am = appContext.getSystemService(ActivityManager::class.java) ?: return
+        val memInfo = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(memInfo)
+        if (memInfo.lowMemory || memInfo.availMem < MIN_AVAIL_MEM_BYTES) {
+            val availMb = memInfo.availMem / (1024L * 1024L)
+            throw IllegalStateException(
+                "기기 여유 메모리가 부족합니다 (${availMb}MB). 다른 앱을 닫거나 더 가벼운 모델(Qwen3 1.7B)을 사용하세요.",
+            )
+        }
+    }
+
+    private fun scheduleIdleUnload() {
+        idleJob?.cancel()
+        idleJob = idleScope.launch {
+            delay(IDLE_UNLOAD_MS)
+            lock.withLock { closeLocked() }
+        }
+    }
+
+    /**
+     * Releases cached native memory immediately if idle, or schedules immediate release
+     * once the active inference completes. Returns `true` if freed right away.
+     */
+    fun unload(): Boolean {
+        idleJob?.cancel()
         if (lock.tryLock()) {
             try {
                 closeLocked()
+                pendingUnload = false
+                return true
             } finally {
                 lock.unlock()
             }
         }
+        pendingUnload = true
+        return false
     }
 
-    fun unloadIfMatching(path: String) {
-        if (cachedPath == path) unload()
+    /** Returns `true` if safe to delete the file (either not loaded or successfully unloaded). */
+    fun unloadIfMatching(path: String): Boolean {
+        if (cachedPath != path) return true
+        return unload()
     }
 
     private fun closeLocked() {
         runCatching { cachedEngine?.close() }
         cachedEngine = null
         cachedPath = null
-        cachedGpu = false
+        cachedRequestedGpu = false
+        activeGpu = false
     }
 }

@@ -29,13 +29,16 @@ import com.jacob.echolingo.speech.micRecord
 import com.jacob.echolingo.speech.playbackRecord
 import com.jacob.echolingo.speech.streamSpeechSegments
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.math.abs
 
 class CaptureService : LifecycleService() {
 
@@ -44,6 +47,8 @@ class CaptureService : LifecycleService() {
     private var playbackJob: Job? = null
     private var stoppedWithError = false
     private val asrLock = Mutex()
+    private var cachedVoiceprintVersion = -1
+    private var cachedVoiceprint: FloatArray? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
@@ -115,6 +120,7 @@ class CaptureService : LifecycleService() {
                 streamSpeechSegments(
                     record = micRecord(),
                     engine = engine,
+                    isPaused = { studyMicPaused },
                     onLevel = { _micLevel.value = it },
                 ) { handleSegment(engine, it, fromMedia = false) }
             } catch (e: CancellationException) {
@@ -256,9 +262,20 @@ class CaptureService : LifecycleService() {
     }
 
     private suspend fun handleSegment(engine: SpeechEngine, samples: FloatArray, fromMedia: Boolean) {
-        if (samples.size < SAMPLE_RATE / 3) return
+        if (samples.size < SAMPLE_RATE / 3) {
+            samples.fill(0f)
+            return
+        }
         val settings = Settings(this)
+        var utteranceToInsert: Utterance? = null
+        var nextStatus: String? = null
+        var nextDebug: String? = null
+
         try {
+            // Boost quiet arm's-length microphone speech gently so ASR matches digital playback clarity.
+            if (!fromMedia) {
+                normalizeQuietMic(samples)
+            }
             asrLock.withLock {
                 val (source, similarity) = if (fromMedia) {
                     Source.MEDIA to null
@@ -267,37 +284,66 @@ class CaptureService : LifecycleService() {
                 }
                 if (settings.meOnly && source == Source.OTHER) {
                     val simText = similarity?.let { "%.2f".format(it) } ?: "-"
-                    _debugInfo.value = "다른 목소리로 제외됨 (유사도 $simText < ${"%.2f".format(settings.speakerThreshold)})"
-                    return
+                    nextDebug = "다른 목소리로 제외됨 (유사도 $simText < ${"%.2f".format(settings.speakerThreshold)})"
+                    return@withLock
                 }
                 val t = engine.transcribe(samples)
                 if (t.text.length < 2) {
-                    _debugInfo.value = "짧은 소리 무시 (${"%.1f".format(samples.size.toFloat() / SAMPLE_RATE)}초)"
-                    return
+                    nextDebug = "짧은 소리/잡음 무시 (${"%.1f".format(samples.size.toFloat() / SAMPLE_RATE)}초)"
+                    return@withLock
                 }
-                AppDatabase.get(this).utterances().insert(
-                    Utterance(text = t.text, source = source, lang = "ko", createdAt = System.currentTimeMillis()),
+                utteranceToInsert = Utterance(
+                    text = t.text,
+                    source = source,
+                    lang = t.lang,
+                    createdAt = System.currentTimeMillis(),
                 )
                 val prefix = if (fromMedia) "📺" else if (source == Source.ME) "🙋" else "👥"
-                _status.value = "최근 수집: $prefix ${t.text.take(40)}"
-                _debugInfo.value = if (similarity != null) {
+                nextStatus = "최근 수집: $prefix ${t.text.take(40)}"
+                nextDebug = if (similarity != null) {
                     "화자 유사도 ${"%.2f".format(similarity)} · ${"%.1f".format(samples.size.toFloat() / SAMPLE_RATE)}초"
                 } else {
                     "${if (fromMedia) "폰 소리" else "마이크"} · ${"%.1f".format(samples.size.toFloat() / SAMPLE_RATE)}초"
                 }
             }
+            // DB write outside asrLock to keep ASR lock contention minimal.
+            utteranceToInsert?.let { AppDatabase.get(this).utterances().insert(it) }
+            nextStatus?.let { _status.value = it }
+            nextDebug?.let { _debugInfo.value = it }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             _debugInfo.value = "인식 오류: ${e.message ?: e.toString()}"
         } finally {
-            // Privacy invariant: wipe PCM audio from RAM immediately after processing.
             samples.fill(0f)
         }
     }
 
+    private fun normalizeQuietMic(samples: FloatArray) {
+        var peak = 0f
+        for (s in samples) {
+            val a = abs(s)
+            if (a > peak) peak = a
+        }
+        if (peak in 0.015f..0.35f) {
+            val gain = (0.55f / peak).coerceAtMost(4.0f)
+            for (i in samples.indices) {
+                samples[i] = (samples[i] * gain).coerceIn(-1f, 1f)
+            }
+        }
+    }
+
+    private fun getCachedVoiceprint(settings: Settings): FloatArray? {
+        val ver = Settings.voiceprintVersion
+        if (cachedVoiceprintVersion != ver) {
+            cachedVoiceprint = settings.voiceprint
+            cachedVoiceprintVersion = ver
+        }
+        return cachedVoiceprint
+    }
+
     private fun classifySpeaker(engine: SpeechEngine, samples: FloatArray, settings: Settings): Pair<String, Float?> {
-        val voiceprint = settings.voiceprint ?: return Source.ME to null
+        val voiceprint = getCachedVoiceprint(settings) ?: return Source.ME to null
         val similarity = SpeechEngine.cosine(engine.embed(samples), voiceprint)
         val source = if (similarity >= settings.speakerThreshold) Source.ME else Source.OTHER
         return source to similarity
@@ -310,7 +356,8 @@ class CaptureService : LifecycleService() {
         if (!stoppedWithError) {
             _status.value = "중지됨"
         }
-        SpeechEngine.shutdown()
+        // Offload native release off main thread to avoid ANR if an ASR decode is finishing.
+        shutdownScope.launch { SpeechEngine.shutdown() }
         super.onDestroy()
     }
 
@@ -330,7 +377,7 @@ class CaptureService : LifecycleService() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle(title)
-            .setContentText("말소리를 텍스트로만 저장하고 오디오는 바로 버립니다")
+            .setContentText("말소리를 텍스트로만 저장하고 오디오는 바로 폐기합니다")
             .setOngoing(true)
             .setContentIntent(open)
             .build()
@@ -345,6 +392,11 @@ class CaptureService : LifecycleService() {
         private const val ACTION_STOP_MIC = "com.jacob.echolingo.STOP_MIC"
         private const val ACTION_START_MEDIA = "com.jacob.echolingo.START_MEDIA"
         private const val ACTION_STOP_MEDIA = "com.jacob.echolingo.STOP_MEDIA"
+
+        private val shutdownScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        @Volatile
+        private var studyMicPaused: Boolean = false
 
         private val _running = MutableStateFlow(false)
         private val _micActive = MutableStateFlow(false)
@@ -361,6 +413,11 @@ class CaptureService : LifecycleService() {
         val debugInfo: StateFlow<String> = _debugInfo
         val micLevel: StateFlow<Float> = _micLevel
         val mediaLevel: StateFlow<Float> = _mediaLevel
+
+        /** Temporarily pauses background mic capture while the learner speaks in Review/Talk screens. */
+        fun setStudyMicPaused(paused: Boolean) {
+            studyMicPaused = paused
+        }
 
         fun startMic(context: Context) {
             val intent = Intent(context, CaptureService::class.java).setAction(ACTION_START_MIC)

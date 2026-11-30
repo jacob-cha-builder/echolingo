@@ -120,6 +120,8 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
 
     var localLlmId by remember { mutableStateOf(settings.localLlmId) }
     var localLlmUseGpu by remember { mutableStateOf(settings.localLlmUseGpu) }
+    var localIncludeMedia by remember { mutableStateOf(settings.localIncludeMedia) }
+    var localChargingOnly by remember { mutableStateOf(settings.localChargingOnly) }
     var localLlmMenuExpanded by remember { mutableStateOf(false) }
     var localLlmRefreshTick by remember { mutableIntStateOf(0) }
     val selectedLocalPreset = remember(localLlmId) { LocalLlmModels.presetById(localLlmId) }
@@ -248,7 +250,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                 }
             }
             Text(
-                "오디오는 파일로 저장하지 않고 인식 직후 메모리에서 즉시 덮어써 버립니다.",
+                "오디오는 파일로 저장하지 않고 인식 후 바로 폐기합니다.",
                 style = MaterialTheme.typography.bodySmall,
             )
         }
@@ -314,7 +316,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                 title = "🎙 마이크 수집",
                                 subtitle = "내 목소리 및 주변 대화",
                                 checked = micActive,
-                                enabled = modelsReady && !enrollState.inProgress,
+                                enabled = (modelsReady || micActive) && !enrollState.inProgress,
                             ) { on ->
                                 message = null
                                 VoiceEnrollment.clearMessage()
@@ -336,7 +338,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                 title = "📺 폰 소리 수집",
                                 subtitle = "유튜브·영상·통화 미디어 등 (켤 때 화면 캡처 동의)",
                                 checked = mediaActive,
-                                enabled = modelsReady && !enrollState.inProgress,
+                                enabled = (modelsReady || mediaActive) && !enrollState.inProgress,
                             ) { on ->
                                 message = null
                                 VoiceEnrollment.clearMessage()
@@ -472,6 +474,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                             onClick = {
                                 llmProvider = p
                                 settings.llmProvider = p
+                                PatternWorker.schedule(context)
                             },
                             label = { Text(p.label) },
                         )
@@ -481,7 +484,11 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                 if (llmProvider == LlmProvider.GEMINI_API) {
                     OutlinedTextField(
                         value = apiKey,
-                        onValueChange = { apiKey = it; settings.apiKey = it },
+                        onValueChange = { v ->
+                            apiKey = v
+                            runCatching { settings.apiKey = v }
+                                .onFailure { message = it.message ?: "API 키 저장 실패" }
+                        },
                         label = { Text("Gemini API 키 (aistudio.google.com에서 무료 발급)") },
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
@@ -524,6 +531,8 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                         ready = localLlmReady,
                         expanded = localLlmMenuExpanded,
                         useGpu = localLlmUseGpu,
+                        includeMedia = localIncludeMedia,
+                        chargingOnly = localChargingOnly,
                         downloading = llmDownload.inProgress,
                         downloadTargetId = llmDownload.targetId,
                         downloadProgress = llmDownload.progress,
@@ -540,18 +549,34 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                             localLlmUseGpu = gpu
                             settings.localLlmUseGpu = gpu
                         },
+                        onToggleIncludeMedia = { inc ->
+                            localIncludeMedia = inc
+                            settings.localIncludeMedia = inc
+                        },
+                        onToggleChargingOnly = { chg ->
+                            localChargingOnly = chg
+                            settings.localChargingOnly = chg
+                            PatternWorker.schedule(context)
+                        },
                         onDownload = {
                             message = null
                             LocalLlmModels.startDownload(context, selectedLocalPreset)
                         },
                         onCancelDownload = { LocalLlmModels.cancelDownload() },
                         onDelete = {
-                            LocalLlmModels.delete(context, selectedLocalPreset.id)
-                            localLlmRefreshTick++
+                            if (LocalLlmModels.delete(context, selectedLocalPreset.id)) {
+                                localLlmRefreshTick++
+                            } else {
+                                message = "모델이 사용 중이거나 다운로드 중이라 삭제할 수 없어요."
+                            }
                         },
                         onUnloadRam = {
-                            LocalLlmEngine.unload()
-                            message = "로컬 AI 메모리를 비웠어요."
+                            val freedNow = LocalLlmEngine.unload()
+                            message = if (freedNow) {
+                                "로컬 AI 메모리를 비웠어요."
+                            } else {
+                                "추론 중이라 작업이 끝나는 즉시 메모리를 비울게요."
+                            }
                         },
                     )
                 }
@@ -642,6 +667,8 @@ private fun LocalLlmSelector(
     ready: Boolean,
     expanded: Boolean,
     useGpu: Boolean,
+    includeMedia: Boolean,
+    chargingOnly: Boolean,
     downloading: Boolean,
     downloadTargetId: String?,
     downloadProgress: Float,
@@ -651,6 +678,8 @@ private fun LocalLlmSelector(
     onExpandedChange: (Boolean) -> Unit,
     onSelect: (LocalLlmPreset) -> Unit,
     onToggleGpu: (Boolean) -> Unit,
+    onToggleIncludeMedia: (Boolean) -> Unit,
+    onToggleChargingOnly: (Boolean) -> Unit,
     onDownload: () -> Unit,
     onCancelDownload: () -> Unit,
     onDelete: () -> Unit,
@@ -726,6 +755,18 @@ private fun LocalLlmSelector(
             subtitle = "빠른 추론 (미지원 기기에서는 CPU로 자동 전환)",
             checked = useGpu,
             onChange = onToggleGpu,
+        )
+        ToggleRow(
+            title = "로컬 패턴화에 폰 소리(유튜브 등) 포함",
+            subtitle = "끄면 내 목소리([me]) 위주로만 로컬 패턴을 추출합니다",
+            checked = includeMedia,
+            onChange = onToggleIncludeMedia,
+        )
+        ToggleRow(
+            title = "자동 패턴화는 충전 중일 때만 실행",
+            subtitle = "발열·배터리 보호 (수동 '지금 패턴화'는 언제든 실행 가능)",
+            checked = chargingOnly,
+            onChange = onToggleChargingOnly,
         )
     }
 }

@@ -13,6 +13,8 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Update
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 import org.json.JSONArray
 import org.json.JSONObject
@@ -24,7 +26,13 @@ object Source {
 }
 
 /** One transcribed speech segment. The audio itself is never stored. */
-@Entity(tableName = "utterances")
+@Entity(
+    tableName = "utterances",
+    indices = [
+        Index(value = ["processed", "createdAt"]),
+        Index(value = ["createdAt"]),
+    ],
+)
 data class Utterance(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val text: String,
@@ -32,9 +40,17 @@ data class Utterance(
     val lang: String,
     val createdAt: Long,
     val processed: Boolean = false,
+    val attempts: Int = 0,
 )
 
-@Entity(tableName = "patterns", indices = [Index(value = ["template"], unique = true)])
+@Entity(
+    tableName = "patterns",
+    indices = [
+        Index(value = ["template"], unique = true),
+        Index(value = ["dueAt"]),
+        Index(value = ["createdAt"]),
+    ],
+)
 data class Pattern(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val template: String,
@@ -80,16 +96,36 @@ interface UtteranceDao {
     @Insert
     suspend fun insert(u: Utterance): Long
 
-    @Query("SELECT * FROM utterances WHERE processed = 0 ORDER BY createdAt LIMIT :limit")
-    suspend fun unprocessed(limit: Int): List<Utterance>
+    @Query(
+        """
+        SELECT * FROM utterances
+        WHERE processed = 0 AND attempts < 3
+          AND (:includeMedia = 1 OR source != 'media')
+        ORDER BY CASE WHEN source = 'me' THEN 0 WHEN source = 'other' THEN 1 ELSE 2 END, createdAt ASC
+        LIMIT :limit
+        """,
+    )
+    suspend fun unprocessed(limit: Int, includeMedia: Boolean = true): List<Utterance>
 
-    @Query("SELECT COUNT(*) FROM utterances WHERE processed = 0")
+    @Query("SELECT COUNT(*) FROM utterances WHERE processed = 0 AND attempts < 3")
     fun unprocessedCount(): Flow<Int>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM utterances
+        WHERE processed = 0 AND attempts < 3
+          AND (:includeMedia = 1 OR source != 'media')
+        """,
+    )
+    suspend fun unprocessedCountNow(includeMedia: Boolean = true): Int
 
     @Query("UPDATE utterances SET processed = 1 WHERE id IN (:ids)")
     suspend fun markProcessed(ids: List<Long>)
 
-    @Query("DELETE FROM utterances WHERE processed = 1 AND createdAt < :before")
+    @Query("UPDATE utterances SET attempts = attempts + 1 WHERE id IN (:ids)")
+    suspend fun incrementAttempts(ids: List<Long>)
+
+    @Query("DELETE FROM utterances WHERE (processed = 1 OR attempts >= 3) AND createdAt < :before")
     suspend fun prune(before: Long)
 
     @Query("SELECT * FROM utterances ORDER BY createdAt DESC LIMIT 100")
@@ -116,7 +152,10 @@ interface PatternDao {
     @Query("SELECT * FROM patterns WHERE dueAt <= :now ORDER BY dueAt LIMIT 30")
     suspend fun dueNow(now: Long): List<Pattern>
 
-    @Query("SELECT template FROM patterns ORDER BY createdAt DESC LIMIT 300")
+    @Query("SELECT COUNT(*) FROM patterns WHERE dueAt <= :now")
+    suspend fun dueCount(now: Long): Int
+
+    @Query("SELECT template FROM patterns ORDER BY createdAt DESC")
     suspend fun templates(): List<String>
 
     @Query("SELECT * FROM patterns WHERE reps > 0 ORDER BY RANDOM() LIMIT :n")
@@ -126,7 +165,7 @@ interface PatternDao {
     suspend fun random(n: Int): List<Pattern>
 }
 
-@Database(entities = [Utterance::class, Pattern::class], version = 1, exportSchema = false)
+@Database(entities = [Utterance::class, Pattern::class], version = 2, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun utterances(): UtteranceDao
     abstract fun patterns(): PatternDao
@@ -135,12 +174,25 @@ abstract class AppDatabase : RoomDatabase() {
         @Volatile
         private var instance: AppDatabase? = null
 
+        private val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE utterances ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_utterances_processed_createdAt ON utterances (processed, createdAt)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_utterances_createdAt ON utterances (createdAt)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_patterns_dueAt ON patterns (dueAt)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_patterns_createdAt ON patterns (createdAt)")
+            }
+        }
+
         fun get(context: Context): AppDatabase = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(
                 context.applicationContext,
                 AppDatabase::class.java,
                 "echolingo.db",
-            ).build().also { instance = it }
+            )
+                .addMigrations(MIGRATION_1_2)
+                .build()
+                .also { instance = it }
         }
     }
 }

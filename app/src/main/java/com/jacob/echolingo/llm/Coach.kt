@@ -16,9 +16,19 @@ data class Topic(val questionEn: String, val questionKo: String)
 
 data class SentenceUnit(val source: String, val text: String)
 
+data class ExtractionOutcome(
+    val patterns: List<Pattern>,
+    val hadParseFailure: Boolean = false,
+)
+
 class Coach(private val context: Context, private val settings: Settings) {
 
-    private suspend fun complete(system: String, user: String, json: Boolean = false): String =
+    private suspend fun complete(
+        system: String,
+        user: String,
+        json: Boolean = false,
+        maxOutputTokens: Int = 768,
+    ): String =
         when (settings.llmProvider) {
             LlmProvider.GEMINI_API -> {
                 require(settings.apiKey.isNotBlank()) { "수집 탭 설정에서 Gemini API 키를 입력하세요" }
@@ -32,23 +42,85 @@ class Coach(private val context: Context, private val settings: Settings) {
                     system = system,
                     user = user,
                     json = json,
+                    maxOutputTokens = maxOutputTokens,
                 )
             }
         }
 
     /**
-     * Preprocesses raw ASR utterances (filters fillers, splits long run-ons into sentences)
-     * and runs chunked pattern extraction sized for the active LLM's context & output budget.
+     * Single-utterance extraction for small 2B-4B on-device models:
+     * splits long run-ons into concise units, extracts 1 pattern per unit with deterministic
+     * grounding & format validation + 1 retry on rejection.
      */
+    suspend fun extractPatternsLocalSingle(
+        utterance: Utterance,
+        existing: List<String>,
+    ): ExtractionOutcome {
+        val units = preprocessUtterances(listOf(utterance), maxLen = 75)
+        if (units.isEmpty()) return ExtractionOutcome(emptyList(), hadParseFailure = false)
+
+        val seen = existing.mapTo(HashSet()) { normalizeTemplate(it) }
+        val collected = ArrayList<Pattern>()
+        val now = System.currentTimeMillis()
+        var anyFailure = false
+
+        // Cap at 2 sentence units per raw utterance so 1 long clip stays fast and high-signal.
+        for (unit in units.take(2)) {
+            val baseUser = "Source: [${unit.source}]\nKorean utterance: ${unit.text}"
+            val result = extractOneValidated(baseUser, unit.text, seen, now)
+            if (result == null) {
+                anyFailure = true
+            } else if (result.pattern != null) {
+                collected.add(result.pattern)
+            }
+        }
+        return ExtractionOutcome(collected, hadParseFailure = anyFailure && collected.isEmpty())
+    }
+
+    private data class SingleAttempt(val pattern: Pattern?)
+
+    private suspend fun extractOneValidated(
+        baseUser: String,
+        originKoFallback: String,
+        seen: MutableSet<String>,
+        now: Long,
+    ): SingleAttempt? {
+        var userPrompt = baseUser
+        repeat(2) { attempt ->
+            val raw = complete(EXTRACT_SYSTEM_LOCAL_SINGLE, userPrompt, json = true, maxOutputTokens = 512)
+            val obj = parseSingleObjectResilient(raw) ?: return null
+            if (obj.optBoolean("skip", false)) return SingleAttempt(null)
+
+            val candidate = sanitizePatternObject(obj, originKoFallback)
+            val reason = rejectReason(candidate, originKoFallback)
+            if (reason == null) {
+                val template = candidate.template
+                if (!seen.add(normalizeTemplate(template))) return SingleAttempt(null)
+                return SingleAttempt(
+                    Pattern(
+                        template = template,
+                        meaningKo = candidate.meaningKo,
+                        originKo = candidate.originKo,
+                        originEn = candidate.originEn,
+                        examplesJson = candidate.examples.toJson(),
+                        createdAt = now,
+                        dueAt = now,
+                    ),
+                )
+            }
+            if (attempt == 0) {
+                userPrompt = "$baseUser\n\nPrevious output rejected ($reason). Fix it: pattern MUST be 3-9 words with 1-2 ___ blanks directly taken from origin_en, and examples must use that exact pattern."
+            }
+        }
+        return SingleAttempt(null)
+    }
+
+    /** Cloud batch extraction (Gemini API). */
     suspend fun extractPatterns(batch: List<Utterance>, existing: List<String>): List<Pattern> {
-        val isLocal = settings.llmProvider == LlmProvider.LOCAL_LITERT
-        val units = preprocessUtterances(batch)
+        val units = preprocessUtterances(batch, maxLen = 100)
         if (units.isEmpty()) return emptyList()
 
-        val maxChunkChars = if (isLocal) 550 else 5_500
-        val maxChunkSentences = if (isLocal) 6 else 60
-        val chunks = chunkSentences(units, maxChunkChars, maxChunkSentences)
-
+        val chunks = chunkSentences(units, maxChars = 5_500, maxCount = 60)
         val seen = existing.mapTo(HashSet()) { normalizeTemplate(it) }
         val knownTemplates = ArrayList(existing)
         val collected = ArrayList<Pattern>()
@@ -56,9 +128,7 @@ class Coach(private val context: Context, private val settings: Settings) {
 
         for (chunk in chunks) {
             val user = buildString {
-                // Omit EXISTING PATTERNS for small 2B-4B local models: they tend to copy
-                // "do not repeat" items verbatim ("pink elephant" effect); we deduplicate in code.
-                if (!isLocal && knownTemplates.isNotEmpty()) {
+                if (knownTemplates.isNotEmpty()) {
                     appendLine("EXISTING PATTERNS (do not repeat):")
                     knownTemplates.takeLast(300).forEach { appendLine("- $it") }
                     appendLine()
@@ -66,8 +136,7 @@ class Coach(private val context: Context, private val settings: Settings) {
                 appendLine("UTTERANCES:")
                 chunk.forEachIndexed { i, u -> appendLine("${i + 1}. [${u.source}] ${u.text}") }
             }
-            val system = if (isLocal) EXTRACT_SYSTEM_LOCAL else EXTRACT_SYSTEM_CLOUD
-            val raw = complete(system, user, json = true)
+            val raw = complete(EXTRACT_SYSTEM_CLOUD, user, json = true, maxOutputTokens = 2048)
             val arr = parsePatternsResilient(raw)
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
@@ -98,54 +167,135 @@ class Coach(private val context: Context, private val settings: Settings) {
         complete(
             FEEDBACK_SYSTEM,
             "Target pattern: ${pattern.template}\nKorean prompt: $promptKo\nReference answer: $referenceEn\nLearner said: $answer",
+            maxOutputTokens = 384,
         ).trim()
 
     suspend fun topic(patterns: List<Pattern>): Topic {
-        val json = GeminiClient.extractJson(
-            complete(TOPIC_SYSTEM, patterns.joinToString("\n") { "- ${it.template}" }, json = true),
+        val raw = complete(
+            TOPIC_SYSTEM,
+            patterns.joinToString("\n") { "- ${it.template}" },
+            json = true,
+            maxOutputTokens = 200,
         )
+        val json = parseSingleObjectResilient(raw)
+            ?: throw IllegalStateException("AI가 질문을 JSON으로 만들지 못했어요. 다시 시도하세요.")
         val en = json.optString("question_en").trim()
         val ko = json.optString("question_ko").trim()
         require(en.isNotBlank()) { "AI가 질문을 생성하지 못했어요. 다시 시도하세요." }
         return Topic(en, ko)
     }
 
-    suspend fun evaluateTalk(topic: Topic, patterns: List<Pattern>, answer: String): String =
-        complete(
+    suspend fun evaluateTalk(topic: Topic, patterns: List<Pattern>, answer: String): String {
+        val usedHint = patterns.joinToString("\n") { p ->
+            val matched = matchesPattern(p.template, answer)
+            "- ${p.template} (${if (matched) "used" else "not detected"})"
+        }
+        return complete(
             TALK_SYSTEM,
-            "Question: ${topic.questionEn}\nPatterns to try:\n" +
-                patterns.joinToString("\n") { "- ${it.template}" } + "\nLearner said: $answer",
+            "Question: ${topic.questionEn}\nPatterns to try:\n$usedHint\nLearner said: $answer",
+            maxOutputTokens = 512,
         ).trim()
+    }
 
     suspend fun moreExamples(pattern: Pattern, existing: List<Example>): List<Example> {
-        val json = GeminiClient.extractJson(
-            complete(
-                EXAMPLES_SYSTEM,
-                "Pattern: ${pattern.template}\nAlready used:\n" + existing.joinToString("\n") { "- ${it.en}" },
-                json = true,
-            ),
-        )
+        val isLocal = settings.llmProvider == LlmProvider.LOCAL_LITERT
+        val prompt = if (isLocal) {
+            "Pattern: ${pattern.template}\nMeaning: ${pattern.meaningKo}"
+        } else {
+            "Pattern: ${pattern.template}\nAlready used:\n" + existing.joinToString("\n") { "- ${it.en}" }
+        }
+        val raw = complete(EXAMPLES_SYSTEM, prompt, json = true, maxOutputTokens = 512)
+        val json = parseSingleObjectResilient(raw) ?: return emptyList()
+        val existingSet = existing.mapTo(HashSet()) { it.en.trim().lowercase() }
         return parseExamples(json.optJSONArray("examples") ?: JSONArray())
+            .filter { it.en.trim().lowercase() !in existingSet }
     }
+
+    internal data class PatternCandidate(
+        val template: String,
+        val meaningKo: String,
+        val originKo: String,
+        val originEn: String,
+        val examples: List<Example>,
+    )
 
     companion object {
         private val SENTENCE_SPLIT_REGEX = Regex("""(?<=[.!?。])\s+|\n+""")
         private val FILLER_ONLY_REGEX = Regex("""^[음어아네예응헐음….\s,!?~ㅋㅎ]+$""")
         private val SOURCE_TAG_PREFIX_REGEX = Regex("""^\[(me|other|media)]\s*""", RegexOption.IGNORE_CASE)
         private val BRACKET_SLOT_REGEX = Regex("""\[[^\[\]]{1,24}]""")
+        private val SLOT_SPACE_PUNCT_REGEX = Regex("""___\s+([,.!?])""")
         private val CLAUSE_BREAK_REGEX = Regex(
             """(거든|거든요|잖아|잖아요|는데|는데요|가지고|니까|니까요|서요|지만|어요|아요|해요|했어|됐어|였어|있어|없어|같아)\s+""",
         )
 
+        internal fun sanitizePatternObject(o: JSONObject, originKoFallback: String): PatternCandidate {
+            val template = o.optString("pattern")
+                .replace(BRACKET_SLOT_REGEX, "___")
+                .replace(SLOT_SPACE_PUNCT_REGEX, "___$1")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            val originEn = o.optString("origin_en").replace(Regex("\\s+"), " ").trim()
+            val originKo = o.optString("origin_ko")
+                .replace(SOURCE_TAG_PREFIX_REGEX, "")
+                .trim()
+                .ifBlank { originKoFallback }
+            val meaningKo = o.optString("meaning_ko").replace(Regex("\\s+"), " ").trim()
+            val examples = parseExamples(o.optJSONArray("examples") ?: JSONArray())
+                .filter { it.en.isNotBlank() && it.ko.isNotBlank() }
+                .filterNot { it.ko.trim() == originKo.trim() }
+            return PatternCandidate(template, meaningKo, originKo, originEn, examples)
+        }
+
         /**
-         * Cleans ASR output, drops filler-only noise, and splits long monologues into
-         * digestible sentence units (<= ~100 chars each) so small local LLMs never overflow.
+         * Deterministic quality gate to stop small local LLMs from storing hallucinated,
+         * overly long, or ungrounded English patterns.
          */
-        fun preprocessUtterances(batch: List<Utterance>): List<SentenceUnit> = buildList {
+        internal fun rejectReason(c: PatternCandidate, originKo: String): String? {
+            if (c.template.isBlank() || c.originEn.isBlank()) return "missing_fields"
+            val words = c.template.split(Regex("\\s+")).filter { it.isNotBlank() }
+            if (words.size !in 3..10) return "pattern_word_count_${words.size}"
+            val slots = Regex("___").findAll(c.template).count()
+            if (slots !in 1..2) return "slot_count_$slots"
+            if (c.meaningKo.length < 4) return "missing_meaning_ko"
+            if (c.examples.isEmpty()) return "no_valid_examples"
+
+            // Grounding check: >= 50% of fixed content words (>2 chars) must appear in origin_en.
+            val originWords = c.originEn.lowercase().split(Regex("[^a-z']+")).filter { it.isNotBlank() }.toSet()
+            val fixedWords = c.template.lowercase()
+                .replace("___", " ")
+                .split(Regex("[^a-z']+"))
+                .filter { it.length > 2 }
+            if (fixedWords.isNotEmpty()) {
+                val hits = fixedWords.count { it in originWords }
+                if (hits * 2 < fixedWords.size) return "ungrounded_in_origin_en"
+            }
+
+            // Reject if no example actually uses the pattern frame.
+            val matchedExamples = c.examples.count { matchesPattern(c.template, it.en) }
+            if (matchedExamples == 0) return "examples_do_not_match_pattern"
+
+            // Guard against copying the raw Korean utterance as meaning.
+            if (c.meaningKo.trim() == originKo.trim()) return "meaning_copied_origin"
+            return null
+        }
+
+        internal fun matchesPattern(template: String, sentence: String): Boolean {
+            val parts = template.split("___")
+                .map { it.trim().trimEnd('.', '!', '?').trim() }
+                .filter { it.isNotEmpty() }
+            if (parts.isEmpty()) return false
+            val regexStr = parts.joinToString(".+?") { Regex.escape(it) }
+            return runCatching {
+                Regex(regexStr, RegexOption.IGNORE_CASE).containsMatchIn(sentence)
+            }.getOrDefault(false)
+        }
+
+        fun preprocessUtterances(batch: List<Utterance>, maxLen: Int = 100): List<SentenceUnit> = buildList {
             for (u in batch) {
                 val cleaned = u.text.replace(Regex("\\s+"), " ").trim()
                 if (cleaned.length < 4 || FILLER_ONLY_REGEX.matches(cleaned)) continue
-                for (sentence in splitIntoShortSentences(cleaned, maxLen = 100)) {
+                for (sentence in splitIntoShortSentences(cleaned, maxLen = maxLen)) {
                     val s = sentence.trim()
                     if (s.length < 4 || FILLER_ONLY_REGEX.matches(s)) continue
                     add(SentenceUnit(u.source, s))
@@ -161,7 +311,6 @@ class Coach(private val context: Context, private val settings: Settings) {
                     result.add(part)
                     continue
                 }
-                // Try splitting on natural Korean clause endings first.
                 val clauses = part.replace(CLAUSE_BREAK_REGEX, "$1\n")
                     .split('\n')
                     .map { it.trim() }
@@ -227,11 +376,26 @@ class Coach(private val context: Context, private val settings: Settings) {
             return chunks
         }
 
-        /**
-         * Parses `{"patterns": [...]}` normally first, and if a local LLM truncated mid-array
-         * (e.g. `Unterminated array at character ...`), salvages every complete pattern JSON object
-         * emitted before the cutoff.
-         */
+        fun parseSingleObjectResilient(raw: String): JSONObject? {
+            runCatching { GeminiClient.extractJson(raw) }.getOrNull()?.let { return it }
+            // Attempt minor repair: remove trailing commas before } or ] and append missing }.
+            val start = raw.indexOf('{')
+            if (start < 0) return null
+            var candidate = raw.substring(start)
+                .replace(Regex(",\\s*([}\\]])"), "$1")
+                .trim()
+            val end = candidate.lastIndexOf('}')
+            if (end > 0) candidate = candidate.substring(0, end + 1)
+            runCatching { JSONObject(candidate) }.getOrNull()?.let { return it }
+            // Try closing 1-2 unclosed braces.
+            var patched = candidate
+            repeat(2) {
+                patched += "}"
+                runCatching { JSONObject(patched) }.getOrNull()?.let { return it }
+            }
+            return null
+        }
+
         fun parsePatternsResilient(raw: String): JSONArray {
             runCatching {
                 GeminiClient.extractJson(raw).optJSONArray("patterns")
@@ -303,18 +467,25 @@ class Coach(private val context: Context, private val settings: Settings) {
             Give exactly 4 examples per pattern, each in a different everyday situation.
         """.trimIndent()
 
-        // Translate-first schema tested on Gemma 4 E2B: achieves 100% strict JSON and diverse patterns.
-        private val EXTRACT_SYSTEM_LOCAL = """
-            You are an English speaking coach for a Korean learner.
-            Pick up to 3 useful Korean utterances below (prioritize [${Source.ME}]). For each one:
-            1. Clean the Korean sentence (origin_ko, fix obvious ASR typos, no [me]/[media] tags).
-            2. Translate it into natural spoken English (origin_en).
-            3. Extract ONE short, reusable spoken English pattern (3 to 8 words, using ___ for blanks, NEVER [brackets]) directly from origin_en (pattern).
-            4. Explain the pattern nuance in 1 short Korean sentence (meaning_ko).
-            5. Write 2 new everyday example sentences using that exact pattern (examples).
+        // 1-shot single-utterance prompt calibrated for 2B-4B local models (Gemma 4 / Qwen3).
+        private val EXTRACT_SYSTEM_LOCAL_SINGLE = """
+            You are an English speaking coach for a Korean adult learner.
+            Given ONE Korean utterance (may have speech-recognition typos):
+            - If it is meaningless noise/gibberish, respond ONLY: {"skip":true}
+            - Otherwise:
+              1. Translate its true meaning into natural spoken English (origin_en).
+              2. Extract ONE short, reusable everyday English pattern DIRECTLY from origin_en: 3 to 9 words, 1 or 2 ___ blanks, NEVER [brackets], NEVER a full sentence template.
+              3. Explain when to use this pattern in 1 short Korean sentence (meaning_ko).
+              4. Write 2 new, everyday examples that literally use the exact pattern words, with accurate Korean translations.
 
-            Output ONLY valid raw JSON matching this schema (no markdown, no extra text):
-            {"patterns":[{"origin_ko":"...","origin_en":"...","pattern":"...","meaning_ko":"...","examples":[{"en":"...","ko":"..."},{"en":"...","ko":"..."}]}]}
+            GOOD example:
+            Input: "비행기 표를 미리 예매해 둘걸 그랬어."
+            Output: {"origin_en":"I should have booked the flight ticket in advance.","pattern":"I should have ___ in advance.","meaning_ko":"미리 해두지 못한 일을 후회할 때 쓰는 표현입니다.","examples":[{"en":"I should have checked the weather in advance.","ko":"날씨를 미리 확인해 둘걸 그랬어."},{"en":"I should have reserved a table in advance.","ko":"테이블을 미리 예약해 둘걸 그랬어."}]}
+
+            BAD pattern (NEVER do this): "Even if someone's ___ is a bit direct, I think it's best to ___ the parts that ___ first." (too long, too many blanks).
+
+            Output ONLY raw valid JSON (no markdown):
+            {"origin_en":"...","pattern":"...","meaning_ko":"...","examples":[{"en":"...","ko":"..."},{"en":"...","ko":"..."}]}
         """.trimIndent()
 
         private const val FEEDBACK_SYSTEM =

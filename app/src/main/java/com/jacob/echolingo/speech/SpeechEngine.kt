@@ -18,7 +18,7 @@ import kotlin.math.sqrt
 const val SAMPLE_RATE = 16_000
 const val VAD_WINDOW_SIZE = 512
 
-data class Transcript(val text: String)
+data class Transcript(val text: String, val lang: String = "ko")
 
 class SpeechEngine private constructor(private val context: Context) {
 
@@ -28,7 +28,7 @@ class SpeechEngine private constructor(private val context: Context) {
     @Volatile
     private var closed = false
 
-    private fun getRecognizer(): OfflineRecognizer {
+    private fun getRecognizer(): Pair<OfflineRecognizer, SttModel> {
         check(!closed) { "SpeechEngine has been closed" }
         val desired = Settings(context).sttModel
         if (recognizerRef != null && loadedSttModel != desired) {
@@ -36,10 +36,11 @@ class SpeechEngine private constructor(private val context: Context) {
             recognizerRef = null
             loadedSttModel = null
         }
-        return recognizerRef ?: buildRecognizer(desired).also {
+        val rec = recognizerRef ?: buildRecognizer(desired).also {
             recognizerRef = it
             loadedSttModel = desired
         }
+        return rec to desired
     }
 
     private fun buildRecognizer(model: SttModel): OfflineRecognizer {
@@ -89,11 +90,11 @@ class SpeechEngine private constructor(private val context: Context) {
             config = VadModelConfig(
                 sileroVadModelConfig = SileroVadModelConfig(
                     model = Models.path(context, Models.VAD),
-                    threshold = 0.35f,
-                    minSilenceDuration = 0.55f,
-                    minSpeechDuration = 0.25f,
+                    threshold = 0.40f,
+                    minSilenceDuration = 0.65f,
+                    minSpeechDuration = 0.30f,
                     windowSize = VAD_WINDOW_SIZE,
-                    maxSpeechDuration = 15f,
+                    maxSpeechDuration = 12f,
                 ),
                 sampleRate = SAMPLE_RATE,
                 numThreads = 1,
@@ -104,13 +105,13 @@ class SpeechEngine private constructor(private val context: Context) {
     @Synchronized
     fun transcribe(samples: FloatArray): Transcript {
         if (closed) return Transcript("")
-        val recognizer = getRecognizer()
+        val (recognizer, model) = getRecognizer()
         val stream = recognizer.createStream()
         try {
             stream.acceptWaveform(samples, SAMPLE_RATE)
             recognizer.decode(stream)
             val r = recognizer.getResult(stream)
-            return Transcript(formatTranscript(r.text, r.tokens))
+            return formatTranscript(model, r.text, r.tokens, r.lang, r.event)
         } finally {
             stream.release()
         }
@@ -145,6 +146,8 @@ class SpeechEngine private constructor(private val context: Context) {
         @Volatile
         private var instance: SpeechEngine? = null
         private val SPECIAL_TAG_REGEX = Regex("""<\|[^|]+\|>""")
+        private val NON_SPEECH_EVENTS = setOf("bgm", "noise", "applause", "laughter", "crying", "cough", "sneeze")
+        private val BLOCKED_LANGS = setOf("zh", "yue", "ja")
 
         fun get(context: Context): SpeechEngine = instance ?: synchronized(this) {
             instance ?: SpeechEngine(context.applicationContext).also { instance = it }
@@ -160,22 +163,38 @@ class SpeechEngine private constructor(private val context: Context) {
             old?.close()
         }
 
-        /**
-         * Preserves Korean word spacing from SentencePiece tokens when sherpa-onnx v2.0.x
-         * strips spaces between CJK characters in `result.text`, and strips SenseVoice tags.
-         */
-        private fun formatTranscript(text: String, tokens: Array<String>): String {
+        private fun formatTranscript(
+            model: SttModel,
+            text: String,
+            tokens: Array<String>,
+            detectedLang: String,
+            detectedEvent: String,
+        ): Transcript {
+            if (model == SttModel.SENSEVOICE) {
+                val eventNorm = detectedEvent.replace("<|", "").replace("|>", "").trim().lowercase()
+                if (eventNorm in NON_SPEECH_EVENTS) return Transcript("")
+                val langNorm = detectedLang.replace("<|", "").replace("|>", "").trim().lowercase()
+                if (langNorm in BLOCKED_LANGS) return Transcript("")
+                val cleaned = text
+                    .replace(SPECIAL_TAG_REGEX, " ")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+                val lang = if (langNorm == "en") "en" else "ko"
+                return Transcript(cleaned, lang)
+            }
+
+            // Zipformer Korean: preserve SentencePiece word spacing when sherpa-onnx v2.0.x strips CJK spaces.
             val raw = if (tokens.isNotEmpty() && tokens.any { it.contains(' ') || it.contains('\u2581') }) {
-                val joined = tokens.joinToString("")
-                    .replace('\u2581', ' ')
+                val joined = tokens.joinToString("").replace('\u2581', ' ')
                 if (joined.isNotBlank()) joined else text
             } else {
                 text
             }
-            return raw
+            val cleaned = raw
                 .replace(SPECIAL_TAG_REGEX, " ")
                 .replace(Regex("\\s+"), " ")
                 .trim()
+            return Transcript(cleaned, "ko")
         }
 
         fun cosine(a: FloatArray, b: FloatArray): Float {
