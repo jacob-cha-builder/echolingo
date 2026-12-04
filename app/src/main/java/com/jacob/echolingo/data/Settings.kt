@@ -3,6 +3,7 @@ package com.jacob.echolingo.data
 import android.content.Context
 import com.jacob.echolingo.llm.LocalLlmModels
 import com.jacob.echolingo.speech.SttModel
+import java.time.LocalDate
 
 class Settings(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -86,6 +87,87 @@ class Settings(context: Context) {
     var lastSeenVersion: String
         get() = prefs.getString("last_seen_version", "") ?: ""
         set(v) = prefs.edit().putString("last_seen_version", v).apply()
+
+    // Gamification: XP, daily streak & 60s blitz best score
+    var totalXp: Int
+        get() = prefs.getInt("total_xp", 0).coerceAtLeast(0)
+        set(v) = prefs.edit().putInt("total_xp", v.coerceAtLeast(0)).apply()
+
+    var streakDays: Int
+        get() = prefs.getInt("streak_days", 0).coerceAtLeast(0)
+        private set(v) = prefs.edit().putInt("streak_days", v.coerceAtLeast(0)).apply()
+
+    var lastPracticeDate: String
+        get() = prefs.getString("last_practice_date", "") ?: ""
+        private set(v) = prefs.edit().putString("last_practice_date", v).apply()
+
+    var blitzBestScore: Int
+        get() = prefs.getInt("blitz_best_score", 0).coerceAtLeast(0)
+        set(v) = prefs.edit().putInt("blitz_best_score", v.coerceAtLeast(0)).apply()
+
+    fun todayXp(): Int {
+        val today = LocalDate.now().toString()
+        return if (prefs.getString("today_xp_date", "") == today) prefs.getInt("today_xp", 0) else 0
+    }
+
+    fun activeStreakDays(): Int {
+        val last = lastPracticeDate
+        if (last.isBlank()) return 0
+        val today = LocalDate.now()
+        val yesterday = today.minusDays(1).toString()
+        return if (last == today.toString() || last == yesterday) streakDays else 0
+    }
+
+    /** Awards XP, updates today's XP and daily streak, and returns the new total XP. */
+    fun awardXp(amount: Int): Int {
+        val gain = amount.coerceAtLeast(1)
+        val today = LocalDate.now()
+        val todayStr = today.toString()
+        val yesterdayStr = today.minusDays(1).toString()
+        val prevDate = lastPracticeDate
+        val newStreak = when (prevDate) {
+            todayStr -> streakDays.coerceAtLeast(1)
+            yesterdayStr -> streakDays + 1
+            else -> 1
+        }
+        val newTodayXp = if (prefs.getString("today_xp_date", "") == todayStr) {
+            prefs.getInt("today_xp", 0) + gain
+        } else {
+            gain
+        }
+        val newTotal = totalXp + gain
+        prefs.edit()
+            .putInt("total_xp", newTotal)
+            .putInt("today_xp", newTodayXp)
+            .putString("today_xp_date", todayStr)
+            .putInt("streak_days", newStreak)
+            .putString("last_practice_date", todayStr)
+            .apply()
+        return newTotal
+    }
+
+    data class LevelInfo(val level: Int, val title: String, val progress: Float, val xpToNext: Int)
+
+    fun levelInfo(): LevelInfo {
+        val xp = totalXp
+        val xpPerLevel = 120
+        val level = (xp / xpPerLevel) + 1
+        val inLevel = xp % xpPerLevel
+        val title = when {
+            level <= 1 -> "워밍업"
+            level <= 3 -> "말문 트임"
+            level <= 6 -> "패턴 사냥꾼"
+            level <= 10 -> "회화 러너"
+            level <= 15 -> "스피킹 마스터"
+            else -> "에코 네이티브"
+        }
+        return LevelInfo(
+            level = level,
+            title = title,
+            progress = inLevel.toFloat() / xpPerLevel,
+            xpToNext = xpPerLevel - inLevel,
+        )
+    }
 
     companion object {
         @Volatile

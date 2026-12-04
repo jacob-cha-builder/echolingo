@@ -23,12 +23,26 @@ if [[ ! -f "$APK" ]]; then
   exit 1
 fi
 
-echo "Publishing GitHub Release $TAG ($APK)..."
+ASSETS=("$APK")
+
+# Generate verified binary delta patches from up to 2 most recent prior APKs in dist/
+mapfile -t PREV_APKS < <(ls -1t dist/EchoLingo-v*.apk 2>/dev/null | grep -v "EchoLingo-$TAG.apk" | head -n 2 || true)
+for PREV_APK in "${PREV_APKS[@]}"; do
+  PREV_VER="$(basename "$PREV_APK" | sed -E 's/^EchoLingo-v(.*)\.apk$/\1/')"
+  if [[ -n "$PREV_VER" && "$PREV_VER" != "$VERSION" ]]; then
+    PATCH_OUT="dist/patch-from-v${PREV_VER}-to-v${VERSION}.elpatch"
+    echo "Generating delta patch $PREV_VER -> $VERSION..."
+    python3 "$ROOT_DIR/scripts/make_patch.py" "$PREV_APK" "$APK" "$PATCH_OUT" --verify
+    ASSETS+=("$PATCH_OUT")
+  fi
+done
+
+echo "Publishing GitHub Release $TAG (${ASSETS[*]})..."
 if gh release view "$TAG" >/dev/null 2>&1; then
-  gh release upload "$TAG" "$APK" --clobber
+  gh release upload "$TAG" "${ASSETS[@]}" --clobber
   gh release edit "$TAG" --notes "$NOTES"
 else
-  gh release create "$TAG" "$APK" --title "EchoLingo $TAG" --notes "$NOTES"
+  gh release create "$TAG" "${ASSETS[@]}" --title "EchoLingo $TAG" --notes "$NOTES"
 fi
 
 echo "Done! Release $TAG published."

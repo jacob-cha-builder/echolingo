@@ -1,5 +1,6 @@
 package com.jacob.echolingo.work
 
+import android.app.ActivityManager
 import android.content.Context
 import androidx.room.withTransaction
 import androidx.work.Constraints
@@ -22,6 +23,7 @@ import com.jacob.echolingo.data.todayKey
 import com.jacob.echolingo.llm.Coach
 import com.jacob.echolingo.llm.LocalLlmEngine
 import com.jacob.echolingo.llm.LocalLlmModels
+import com.jacob.echolingo.speech.SttModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -49,9 +51,15 @@ class PatternWorker(context: Context, params: WorkerParameters) : CoroutineWorke
             val preset = LocalLlmModels.presetById(settings.localLlmId)
             return Result.failure(workDataOf(KEY_ERROR to "로컬 모델(${preset.displayName})을 먼저 내려받으세요"))
         }
-        // Avoid STT + 2.6GB LLM OOM collision during automatic background runs.
+        // Allow 30-min background refinement while capturing as long as free RAM is healthy.
         if (!force && CaptureService.running.value) {
-            return Result.success(workDataOf(KEY_ADDED to 0, KEY_BOOSTED to 0))
+            val am = applicationContext.getSystemService(ActivityManager::class.java)
+            val memInfo = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(memInfo)
+            val minSafeBytes = if (settings.sttModel == SttModel.WHISPER_TURBO) 2_200_000_000L else 1_400_000_000L
+            if (memInfo.availMem in 1L until minSafeBytes) {
+                return Result.success(workDataOf(KEY_ADDED to 0, KEY_BOOSTED to 0))
+            }
         }
 
         val db = AppDatabase.get(applicationContext)
@@ -195,7 +203,7 @@ class PatternWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         private const val MAX_CLUSTERS_PER_RUN = 10
         private const val TARGET_DAILY_TOPICS = 2
         private const val MAX_RUN_MS = 4 * 60_000L
-        private const val MIN_BATCH = 8
+        private const val MIN_BATCH = 3
         private const val KEEP_DAYS = 14L
 
         private val runLock = Mutex()
@@ -221,7 +229,7 @@ class PatternWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 .setRequiresBatteryNotLow(true)
                 .setRequiresCharging(settings.localChargingOnly)
                 .build()
-            val request = PeriodicWorkRequestBuilder<PatternWorker>(1, TimeUnit.HOURS)
+            val request = PeriodicWorkRequestBuilder<PatternWorker>(30, TimeUnit.MINUTES)
                 .setConstraints(constraints)
                 .build()
             WorkManager.getInstance(context)

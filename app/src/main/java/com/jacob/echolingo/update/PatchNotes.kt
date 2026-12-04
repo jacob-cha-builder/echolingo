@@ -9,6 +9,18 @@ data class PatchNoteEntry(
 object PatchNotes {
     val HISTORY: List<PatchNoteEntry> = listOf(
         PatchNoteEntry(
+            version = "0.6.0",
+            title = "재미있는 4종 연습 모드 · 30분 자동 정제 · 초경량 패치",
+            items = listOf(
+                "복습 탭 전면 업그레이드: 🔥 연속 학습일(스트릭) · 레벨/XP · 실시간 콤보 시스템 추가",
+                "🧩 블록 조립 모드: 소리 내기 어려운 지하철·사무실에서도 단어 칩을 탭해 영어 문장 조립 + 발음 재생",
+                "⚡ 60초 스피드 챌린지: 60초 타임어택 4지선다 + 콤보 배수 + 최고 기록 갱신",
+                "🎧 자동 쉐도잉 모드: 걸으면서·운전하면서 핸즈프리로 한국어 → 2.5초 생각 → 영어 2회 자동 반복",
+                "백그라운드 패턴 자동 정제 주기를 1시간 → 30분으로 단축 (최소 대기 문장 3개, 여유 RAM 확인 후 수집 중에도 실행)",
+                "APK 압축 패키징 적용(87MB → ~30MB대) + 이후 업데이트부터 1MB 안팎 초경량 차분 패치(.elpatch) 지원",
+            ),
+        ),
+        PatchNoteEntry(
             version = "0.5.2",
             title = "마이크 음량 복구 · 실시간 음량 표시",
             items = listOf(

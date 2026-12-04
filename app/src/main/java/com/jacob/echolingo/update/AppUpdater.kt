@@ -29,6 +29,9 @@ data class ReleaseInfo(
     val apkName: String,
     val downloadUrl: String,
     val sizeBytes: Long,
+    val patchName: String? = null,
+    val patchUrl: String? = null,
+    val patchSizeBytes: Long = 0L,
 )
 
 data class UpdateUiState(
@@ -36,6 +39,7 @@ data class UpdateUiState(
     val available: ReleaseInfo? = null,
     val upToDate: Boolean = false,
     val downloading: Boolean = false,
+    val stage: String = "",
     val progress: Float = 0f,
     val downloadedMb: Float = 0f,
     val totalMb: Float = 0f,
@@ -94,7 +98,7 @@ object AppUpdater {
         _state.value = _state.value.copy(checking = true, upToDate = false, message = if (silent) _state.value.message else null)
         scope.launch {
             try {
-                val release = fetchLatestRelease()
+                val release = fetchLatestRelease(current)
                 if (release != null && isNewer(release.version, current)) {
                     val existingApk = apkFile(appContext, release.apkName)
                         .takeIf { it.length() > 1_000_000L && (release.sizeBytes <= 0 || it.length() == release.sizeBytes) }
@@ -123,33 +127,93 @@ object AppUpdater {
     fun startDownload(context: Context, release: ReleaseInfo) {
         if (_state.value.downloading) return
         val appContext = context.applicationContext
+        val oldApk = runCatching { File(appContext.applicationInfo.sourceDir) }.getOrNull()
+        val canUsePatch = release.patchUrl != null && release.patchName != null && oldApk?.canRead() == true
+        val initialTotalBytes = if (canUsePatch && release.patchSizeBytes > 0L) release.patchSizeBytes else release.sizeBytes
         _state.value = _state.value.copy(
             downloading = true,
+            stage = if (canUsePatch) "초경량 패치 내려받는 중…" else "업데이트 내려받는 중…",
             progress = 0f,
             downloadedMb = 0f,
-            totalMb = release.sizeBytes / (1024f * 1024f),
+            totalMb = initialTotalBytes / (1024f * 1024f),
             message = null,
         )
         downloadJob = scope.launch {
             try {
                 val dir = File(appContext.cacheDir, "updates").apply { mkdirs() }
-                // Clean up older cached APKs before downloading.
+                // Clean up older cached APKs/patches before downloading.
                 dir.listFiles()?.forEach { if (it.name != release.apkName) it.delete() }
                 val target = File(dir, release.apkName)
-                Models.downloadFile(
-                    url = release.downloadUrl,
-                    target = target,
-                    minBytes = 1_000_000L,
-                ) { p, doneMb, totalMb ->
+
+                var patchedOk = false
+                if (canUsePatch) {
+                    val patchUrl = release.patchUrl
+                    val patchName = release.patchName
+                    val baseApk = oldApk
+                    val patchFile = File(dir, patchName)
+                    try {
+                        Models.downloadFile(
+                            url = patchUrl,
+                            target = patchFile,
+                            minBytes = 128L,
+                        ) { p, doneMb, totalMb ->
+                            _state.value = _state.value.copy(
+                                downloading = true,
+                                stage = "초경량 패치 내려받는 중…",
+                                progress = p * 0.7f,
+                                downloadedMb = doneMb,
+                                totalMb = totalMb,
+                            )
+                        }
+                        _state.value = _state.value.copy(
+                            downloading = true,
+                            stage = "패치 적용 및 무결성(SHA-256) 검증 중…",
+                            progress = 0.75f,
+                        )
+                        ApkPatcher.applyPatch(baseApk, patchFile, target) { p ->
+                            _state.value = _state.value.copy(
+                                downloading = true,
+                                stage = "패치 적용 및 무결성(SHA-256) 검증 중…",
+                                progress = 0.75f + p * 0.25f,
+                            )
+                        }
+                        patchedOk = true
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Seamless fallback to full APK if base APK hash differs or patch fails.
+                        target.delete()
+                    } finally {
+                        patchFile.delete()
+                    }
+                }
+
+                if (!patchedOk) {
                     _state.value = _state.value.copy(
                         downloading = true,
-                        progress = p,
-                        downloadedMb = doneMb,
-                        totalMb = totalMb,
+                        stage = "전체 APK 내려받는 중…",
+                        progress = 0f,
+                        downloadedMb = 0f,
+                        totalMb = release.sizeBytes / (1024f * 1024f),
                     )
+                    Models.downloadFile(
+                        url = release.downloadUrl,
+                        target = target,
+                        minBytes = 1_000_000L,
+                    ) { p, doneMb, totalMb ->
+                        _state.value = _state.value.copy(
+                            downloading = true,
+                            stage = "전체 APK 내려받는 중…",
+                            progress = p,
+                            downloadedMb = doneMb,
+                            totalMb = totalMb,
+                        )
+                    }
                 }
+
                 _state.value = _state.value.copy(
                     downloading = false,
+                    stage = "",
                     progress = 1f,
                     downloadedApk = target,
                 )
@@ -157,11 +221,12 @@ object AppUpdater {
                     launchInstaller(appContext, target)
                 }
             } catch (e: CancellationException) {
-                _state.value = _state.value.copy(downloading = false)
+                _state.value = _state.value.copy(downloading = false, stage = "")
                 throw e
             } catch (e: Exception) {
                 _state.value = _state.value.copy(
                     downloading = false,
+                    stage = "",
                     message = "업데이트 다운로드 실패: ${e.message ?: e.toString()}",
                 )
             }
@@ -199,7 +264,7 @@ object AppUpdater {
 
     private fun apkFile(context: Context, name: String): File = File(File(context.cacheDir, "updates"), name)
 
-    private suspend fun fetchLatestRelease(): ReleaseInfo? = withContext(Dispatchers.IO) {
+    private suspend fun fetchLatestRelease(currentVersion: String): ReleaseInfo? = withContext(Dispatchers.IO) {
         val conn = (URL(LATEST_URL).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 15_000
@@ -218,22 +283,50 @@ object AppUpdater {
             val version = tag.removePrefix("v").removePrefix("V").trim()
             val notes = json.optString("body").trim()
             val assets = json.optJSONArray("assets") ?: JSONArray()
+
+            var apkName: String? = null
+            var apkUrl: String? = null
+            var apkSize = 0L
+            val expectedPatchName = if (currentVersion.isNotBlank()) {
+                "patch-from-v$currentVersion-to-v$version.elpatch"
+            } else {
+                null
+            }
+            var patchName: String? = null
+            var patchUrl: String? = null
+            var patchSize = 0L
+
             for (i in 0 until assets.length()) {
                 val a = assets.optJSONObject(i) ?: continue
                 val name = a.optString("name").trim()
                 val url = a.optString("browser_download_url").trim()
-                if (name.endsWith(".apk", ignoreCase = true) && url.isNotBlank()) {
-                    return@withContext ReleaseInfo(
-                        version = version,
-                        tag = tag,
-                        notes = notes,
-                        apkName = name,
-                        downloadUrl = url,
-                        sizeBytes = a.optLong("size", 0L),
-                    )
+                val size = a.optLong("size", 0L)
+                if (url.isBlank()) continue
+                if (apkName == null && name.endsWith(".apk", ignoreCase = true)) {
+                    apkName = name
+                    apkUrl = url
+                    apkSize = size
+                } else if (expectedPatchName != null && name.equals(expectedPatchName, ignoreCase = true)) {
+                    patchName = name
+                    patchUrl = url
+                    patchSize = size
                 }
             }
-            null
+            if (apkName != null && apkUrl != null) {
+                ReleaseInfo(
+                    version = version,
+                    tag = tag,
+                    notes = notes,
+                    apkName = apkName,
+                    downloadUrl = apkUrl,
+                    sizeBytes = apkSize,
+                    patchName = patchName,
+                    patchUrl = patchUrl,
+                    patchSizeBytes = patchSize,
+                )
+            } else {
+                null
+            }
         } finally {
             conn.disconnect()
         }

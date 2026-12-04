@@ -281,12 +281,13 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                 }
                             }
                             if (updateState.downloading) {
-                                val mbInfo = if (updateState.totalMb > 0f) {
+                                val mbInfo = if (updateState.totalMb > 0f && updateState.stage.contains("내려받는")) {
                                     " (${"%.1f".format(updateState.downloadedMb)} / ${"%.1f".format(updateState.totalMb)} MB)"
                                 } else {
                                     ""
                                 }
-                                Text("업데이트 내려받는 중…$mbInfo", style = MaterialTheme.typography.bodySmall)
+                                val stageLabel = updateState.stage.ifBlank { "업데이트 내려받는 중…" }
+                                Text("$stageLabel$mbInfo", style = MaterialTheme.typography.bodySmall)
                                 LinearProgressIndicator(
                                     progress = { updateState.progress },
                                     modifier = Modifier.fillMaxWidth(),
@@ -297,8 +298,17 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                     Text("지금 설치 (${availableUpdate.tag})")
                                 }
                             } else {
+                                val sizeLabel = if (availableUpdate.patchUrl != null && availableUpdate.patchSizeBytes > 0L) {
+                                    val mb = availableUpdate.patchSizeBytes / (1024f * 1024f)
+                                    "⚡ 초경량 패치 (${"%.1f".format(mb)} MB)"
+                                } else if (availableUpdate.sizeBytes > 0L) {
+                                    val mb = availableUpdate.sizeBytes / (1024f * 1024f)
+                                    "업데이트 다운로드 (${"%.0f".format(mb)} MB)"
+                                } else {
+                                    "업데이트 다운로드 (${availableUpdate.tag})"
+                                }
                                 Button(onClick = { AppUpdater.startDownload(context, availableUpdate) }) {
-                                    Text("업데이트 다운로드 (${availableUpdate.tag})")
+                                    Text(sizeLabel)
                                 }
                             }
                         }
@@ -398,7 +408,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("오늘의 패턴 만들기", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "대기 문장 ${pending}개 · 반복해서 말한 표현을 우선 추출하고 이미 있는 패턴은 집중도를 높입니다.",
+                        "대기 문장 ${pending}개 · 30분마다 자동 정제되며, 반복해서 말한 표현을 우선 추출합니다.",
                         style = MaterialTheme.typography.bodySmall,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -831,8 +841,8 @@ private fun LocalLlmSelector(
             onChange = onToggleIncludeMedia,
         )
         ToggleRow(
-            title = "자동 패턴화는 충전 중일 때만 실행",
-            subtitle = "발열·배터리 보호 (수동 '지금 패턴화'는 언제든 실행 가능)",
+            title = "30분 자동 정제는 충전 중일 때만 실행",
+            subtitle = "끄면 배터리 사용 중에도 30분마다 자동으로 패턴을 정리합니다",
             checked = chargingOnly,
             onChange = onToggleChargingOnly,
         )
