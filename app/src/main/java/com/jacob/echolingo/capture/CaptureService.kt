@@ -367,17 +367,23 @@ class CaptureService : LifecycleService() {
             }
 
             asrLock.withLock {
+                // Optional software GTCRN neural speech denoiser (runs AFTER raw MIC capture, never affects AGC).
+                val speechSamples = if (!fromMedia && settings.useAiDenoiser && Models.gtcrnReady(this)) {
+                    engine.denoise(samples)
+                } else {
+                    samples
+                }
                 val (source, similarity) = if (fromMedia) {
                     Source.MEDIA to null
                 } else {
-                    classifySpeaker(engine, samples, settings)
+                    classifySpeaker(engine, speechSamples, settings)
                 }
                 if (settings.meOnly && source == Source.OTHER) {
                     val simText = similarity?.let { "%.2f".format(it) } ?: "-"
                     nextDebug = "다른 목소리로 제외됨 (유사도 $simText < ${"%.2f".format(settings.speakerThreshold)})"
                     return@withLock
                 }
-                val t = engine.transcribe(samples)
+                val t = engine.transcribe(speechSamples)
                 if (t.text.isBlank()) return@withLock
 
                 val recScore = UtteranceFilter.scoreRecognition(

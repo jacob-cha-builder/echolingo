@@ -73,6 +73,11 @@ class Settings(context: Context) {
         get() = prefs.getBoolean("mic_high_boost", false)
         set(v) = prefs.edit().putBoolean("mic_high_boost", v).apply()
 
+    // Opt-in software GTCRN neural speech denoiser (default OFF per audio guardrail).
+    var useAiDenoiser: Boolean
+        get() = prefs.getBoolean("use_ai_denoiser", false)
+        set(v) = prefs.edit().putBoolean("use_ai_denoiser", v).apply()
+
     var practiceDifficulty: PracticeDifficulty
         get() = PracticeDifficulty.fromId(prefs.getString("practice_difficulty", null))
         set(v) = prefs.edit().putString("practice_difficulty", v.id).apply()

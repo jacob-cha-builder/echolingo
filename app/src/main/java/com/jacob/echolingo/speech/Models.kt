@@ -24,6 +24,12 @@ enum class SttModel(
     val description: String,
     val sizeHint: String,
 ) {
+    QWEN3_ASR(
+        id = "qwen3_asr",
+        label = "Qwen3-ASR 0.6B (최신 LLM-STT)",
+        description = "알리바바 2026 차세대 LLM 기반 STT · 구어체·한영 혼용·문맥 복원 강력",
+        sizeHint = "약 940MB",
+    ),
     WHISPER_TURBO(
         id = "whisper_turbo",
         label = "Whisper Turbo (최고 정확도)",
@@ -75,6 +81,8 @@ object Models {
         "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/main"
     private const val WHISPER_TURBO_ASR =
         "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-turbo/resolve/main"
+    private const val QWEN3_ASR_BASE =
+        "https://huggingface.co/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main"
     private const val MAX_REDIRECTS = 10
 
     val VAD = Spec(
@@ -86,6 +94,11 @@ object Models {
         "speaker-campplus.onnx",
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
         minBytes = 5_000_000L,
+    )
+    val GTCRN = Spec(
+        "gtcrn_simple.onnx",
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx",
+        minBytes = 300_000L,
     )
 
     // Zipformer Korean
@@ -108,44 +121,128 @@ object Models {
     val WHISPER_TURBO_DEC = Spec("whisper-turbo-decoder.int8.onnx", "$WHISPER_TURBO_ASR/turbo-decoder.int8.onnx", minBytes = 250_000_000L)
     val WHISPER_TURBO_TOKENS = Spec("whisper-turbo-tokens.txt", "$WHISPER_TURBO_ASR/turbo-tokens.txt", minBytes = 500_000L)
 
+    // Qwen3-ASR 0.6B (int8, ~941 MB, 128 mel bins)
+    val QWEN3_CONV = Spec("qwen3-asr/conv_frontend.onnx", "$QWEN3_ASR_BASE/conv_frontend.onnx", minBytes = 20_000_000L)
+    val QWEN3_ENC = Spec("qwen3-asr/encoder.int8.onnx", "$QWEN3_ASR_BASE/encoder.int8.onnx", minBytes = 100_000_000L)
+    val QWEN3_DEC = Spec("qwen3-asr/decoder.int8.onnx", "$QWEN3_ASR_BASE/decoder.int8.onnx", minBytes = 500_000_000L)
+    val QWEN3_VOCAB = Spec("qwen3-asr/tokenizer/vocab.json", "$QWEN3_ASR_BASE/tokenizer/vocab.json", minBytes = 1_000_000L)
+    val QWEN3_MERGES = Spec("qwen3-asr/tokenizer/merges.txt", "$QWEN3_ASR_BASE/tokenizer/merges.txt", minBytes = 500_000L)
+    val QWEN3_TOK_CFG = Spec("qwen3-asr/tokenizer/tokenizer_config.json", "$QWEN3_ASR_BASE/tokenizer/tokenizer_config.json", minBytes = 1_000L)
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _downloadState = MutableStateFlow(DownloadUiState())
     val downloadState: StateFlow<DownloadUiState> = _downloadState
     private val _installedModels = MutableStateFlow<Set<SttModel>>(emptySet())
     val installedModels: StateFlow<Set<SttModel>> = _installedModels
+    private val _installedSizes = MutableStateFlow<Map<SttModel, Long>>(emptyMap())
+    val installedSizes: StateFlow<Map<SttModel, Long>> = _installedSizes
+    private val _gtcrnInstalled = MutableStateFlow(false)
+    val gtcrnInstalled: StateFlow<Boolean> = _gtcrnInstalled
     private var activeJob: Job? = null
 
-    fun specsFor(model: SttModel): List<Spec> = when (model) {
-        SttModel.WHISPER_TURBO -> listOf(VAD, SPEAKER, WHISPER_TURBO_ENC, WHISPER_TURBO_DEC, WHISPER_TURBO_TOKENS)
-        SttModel.WHISPER_SMALL -> listOf(VAD, SPEAKER, WHISPER_SMALL_ENC, WHISPER_SMALL_DEC, WHISPER_SMALL_TOKENS)
-        SttModel.SENSEVOICE -> listOf(VAD, SPEAKER, SV_MODEL, SV_TOKENS)
-        SttModel.ZIPFORMER_KO -> listOf(VAD, SPEAKER, ENCODER, DECODER, JOINER, TOKENS)
+    fun asrOnlySpecsFor(model: SttModel): List<Spec> = when (model) {
+        SttModel.QWEN3_ASR -> listOf(QWEN3_CONV, QWEN3_ENC, QWEN3_DEC, QWEN3_VOCAB, QWEN3_MERGES, QWEN3_TOK_CFG)
+        SttModel.WHISPER_TURBO -> listOf(WHISPER_TURBO_ENC, WHISPER_TURBO_DEC, WHISPER_TURBO_TOKENS)
+        SttModel.WHISPER_SMALL -> listOf(WHISPER_SMALL_ENC, WHISPER_SMALL_DEC, WHISPER_SMALL_TOKENS)
+        SttModel.SENSEVOICE -> listOf(SV_MODEL, SV_TOKENS)
+        SttModel.ZIPFORMER_KO -> listOf(ENCODER, DECODER, JOINER, TOKENS)
     }
+
+    fun specsFor(model: SttModel): List<Spec> = listOf(VAD, SPEAKER) + asrOnlySpecsFor(model)
+
+    fun qwen3TokenizerDir(context: Context): String = File(dir(context), "qwen3-asr/tokenizer").absolutePath
 
     fun voiceEnrollReady(context: Context): Boolean =
         listOf(VAD, SPEAKER).all { spec -> File(dir(context), spec.file).length() >= spec.minBytes }
+
+    fun gtcrnReady(context: Context): Boolean = File(dir(context), GTCRN.file).length() >= GTCRN.minBytes
 
     fun path(context: Context, spec: Spec): String = File(dir(context), spec.file).absolutePath
 
     fun ready(context: Context, model: SttModel = Settings(context).sttModel): Boolean =
         specsFor(model).all { spec -> File(dir(context), spec.file).length() >= spec.minBytes }
 
+    fun sizeBytes(context: Context, model: SttModel): Long =
+        asrOnlySpecsFor(model).sumOf { spec -> File(dir(context), spec.file).takeIf { it.isFile }?.length() ?: 0L }
+
     fun refreshInstalled(context: Context) {
         val appContext = context.applicationContext
         scope.launch {
-            _installedModels.value = SttModel.entries.filterTo(HashSet()) { ready(appContext, it) }
+            val installed = HashSet<SttModel>()
+            val sizes = LinkedHashMap<SttModel, Long>()
+            for (m in SttModel.entries) {
+                val sz = sizeBytes(appContext, m)
+                if (ready(appContext, m)) {
+                    installed.add(m)
+                }
+                if (sz > 0L) {
+                    sizes[m] = sz
+                }
+            }
+            _installedModels.value = installed
+            _installedSizes.value = sizes
+            _gtcrnInstalled.value = gtcrnReady(appContext)
         }
     }
 
-    fun deleteAsrFiles(context: Context, model: SttModel) {
-        val toDelete = when (model) {
-            SttModel.WHISPER_TURBO -> listOf(WHISPER_TURBO_ENC, WHISPER_TURBO_DEC, WHISPER_TURBO_TOKENS)
-            SttModel.WHISPER_SMALL -> listOf(WHISPER_SMALL_ENC, WHISPER_SMALL_DEC, WHISPER_SMALL_TOKENS)
-            SttModel.SENSEVOICE -> listOf(SV_MODEL, SV_TOKENS)
-            SttModel.ZIPFORMER_KO -> listOf(ENCODER, DECODER, JOINER, TOKENS)
+    /** Deletes a downloaded STT model's files and returns bytes freed. */
+    fun deleteAsrFiles(context: Context, model: SttModel): Long {
+        val appContext = context.applicationContext
+        var freed = 0L
+        asrOnlySpecsFor(model).forEach { spec ->
+            val f = File(dir(appContext), spec.file)
+            if (f.exists()) {
+                val len = f.length()
+                if (f.delete()) freed += len
+            }
         }
-        toDelete.forEach { File(dir(context), it.file).delete() }
+        if (model == SttModel.QWEN3_ASR) {
+            File(dir(appContext), "qwen3-asr").deleteRecursively()
+        }
+        refreshInstalled(appContext)
+        return freed
+    }
+
+    fun deleteGtcrn(context: Context): Long {
+        val f = File(dir(context), GTCRN.file)
+        val len = if (f.exists()) f.length() else 0L
+        val deleted = f.delete()
         refreshInstalled(context)
+        return if (deleted) len else 0L
+    }
+
+    fun downloadGtcrn(context: Context, onReady: () -> Unit = {}) {
+        if (_downloadState.value.inProgress) return
+        val appContext = context.applicationContext
+        _downloadState.value = DownloadUiState(inProgress = true, currentFile = GTCRN.file)
+        activeJob = scope.launch {
+            try {
+                dir(appContext).mkdirs()
+                val target = File(dir(appContext), GTCRN.file)
+                if (target.length() < GTCRN.minBytes) {
+                    downloadFile(GTCRN.url, target, GTCRN.minBytes) { p, doneMb, totalMb ->
+                        _downloadState.value = DownloadUiState(
+                            inProgress = true,
+                            currentFile = GTCRN.file,
+                            progress = p,
+                            downloadedMb = doneMb,
+                            totalMb = totalMb,
+                        )
+                    }
+                }
+                _downloadState.value = DownloadUiState(inProgress = false)
+                refreshInstalled(appContext)
+                withContext(Dispatchers.Main) { onReady() }
+            } catch (e: CancellationException) {
+                _downloadState.value = DownloadUiState(inProgress = false)
+                throw e
+            } catch (e: Exception) {
+                _downloadState.value = DownloadUiState(
+                    inProgress = false,
+                    error = "AI 노이즈 제거 모델 다운로드 실패: ${e.message ?: e.toString()}",
+                )
+            }
+        }
     }
 
     /** Process-scoped download so switching tabs never cancels STT model downloads. */
@@ -193,6 +290,7 @@ object Models {
         for (spec in specsFor(model)) {
             currentCoroutineContext().ensureActive()
             val target = File(dir(context), spec.file)
+            target.parentFile?.mkdirs()
             if (target.length() >= spec.minBytes) continue
             onProgress(spec.file, 0f, 0f, 0f)
             downloadFile(spec.url, target, spec.minBytes) { p, doneMb, totalMb ->

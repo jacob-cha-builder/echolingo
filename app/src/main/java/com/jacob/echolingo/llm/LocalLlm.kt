@@ -97,6 +97,8 @@ object LocalLlmModels {
 
     private val _installedIds = MutableStateFlow<Set<String>>(emptySet())
     val installedIds: StateFlow<Set<String>> = _installedIds
+    private val _installedSizes = MutableStateFlow<Map<String, Long>>(emptyMap())
+    val installedSizes: StateFlow<Map<String, Long>> = _installedSizes
 
     private var activeJob: Job? = null
 
@@ -114,12 +116,19 @@ object LocalLlmModels {
         return fileFor(context, id).length() >= preset.minBytes
     }
 
-    /** Refreshes installed preset set off the main thread so Compose never blocks on File.length(). */
+    /** Refreshes installed preset set & exact disk sizes off the main thread. */
     fun refreshInstalled(context: Context) {
         val appContext = context.applicationContext
         scope.launch {
-            val found = PRESETS.filter { ready(appContext, it.id) }.mapTo(HashSet()) { it.id }
+            val found = HashSet<String>()
+            val sizes = LinkedHashMap<String, Long>()
+            for (preset in PRESETS) {
+                val len = fileFor(appContext, preset.id).takeIf { it.isFile }?.length() ?: 0L
+                if (len >= preset.minBytes) found.add(preset.id)
+                if (len > 0L) sizes[preset.id] = len
+            }
             _installedIds.value = found
+            _installedSizes.value = sizes
         }
     }
 

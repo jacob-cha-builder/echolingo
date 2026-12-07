@@ -104,8 +104,11 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
     val mediaLevel by CaptureService.mediaLevel.collectAsStateWithLifecycle()
     val sttDownload by Models.downloadState.collectAsStateWithLifecycle()
     val installedStt by Models.installedModels.collectAsStateWithLifecycle()
+    val sttSizes by Models.installedSizes.collectAsStateWithLifecycle()
+    val gtcrnInstalled by Models.gtcrnInstalled.collectAsStateWithLifecycle()
     val llmDownload by LocalLlmModels.downloadState.collectAsStateWithLifecycle()
     val installedLlm by LocalLlmModels.installedIds.collectAsStateWithLifecycle()
+    val llmSizes by LocalLlmModels.installedSizes.collectAsStateWithLifecycle()
     val llmBusyStatus by LocalLlmEngine.busyStatus.collectAsStateWithLifecycle()
     val patternProgress by PatternWorker.progress.collectAsStateWithLifecycle()
     val updateState by AppUpdater.state.collectAsStateWithLifecycle()
@@ -125,6 +128,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
     var minMicRms by remember { mutableFloatStateOf(settings.minMicRms) }
     var minRecScore by remember { mutableFloatStateOf(settings.minRecognitionScore) }
     var micHighBoost by remember { mutableStateOf(settings.micHighBoost) }
+    var useAiDenoiser by remember { mutableStateOf(settings.useAiDenoiser) }
     var notificationsEnabled by remember { mutableStateOf(settings.notificationsEnabled) }
     var hasVoiceprint by remember { mutableStateOf(settings.voiceprint != null) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -679,10 +683,159 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                     }) { Text("${sttModel.label.substringBefore(" (")} 모델 내려받기 (${sttModel.sizeHint})") }
                 } else {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("✓ 설치됨", style = MaterialTheme.typography.bodySmall)
+                        val curBytes = sttSizes[sttModel] ?: 0L
+                        val sizeTag = if (curBytes > 0L) " (${formatBytesMb(curBytes)})" else ""
+                        Text("✓ 설치됨$sizeTag", style = MaterialTheme.typography.bodySmall)
                         if (!running) {
-                            TextButton(onClick = { Models.deleteAsrFiles(context, sttModel) }) {
-                                Text("모델 파일 삭제")
+                            TextButton(onClick = {
+                                val freed = Models.deleteAsrFiles(context, sttModel)
+                                message = "${sttModel.label.substringBefore(" (")} 삭제 완료 (${formatBytesMb(freed)} 확보)"
+                            }) {
+                                Text("삭제")
+                            }
+                        }
+                    }
+                }
+                ToggleRow(
+                    title = "✨ AI 노이즈·울림 제거 (GTCRN · 0.5MB)",
+                    subtitle = if (gtcrnInstalled) {
+                        "설치됨 · 수음된 말소리에서 주변 소음·방 울림을 AI로 제거 후 인식 (마이크 볼륨 영향 없음)"
+                    } else {
+                        "켜면 0.5MB AI 노이즈 제거 모델을 자동 내려받아 수음 정확도를 보강합니다"
+                    },
+                    checked = useAiDenoiser,
+                    enabled = !sttDownload.inProgress,
+                ) { on ->
+                    if (on) {
+                        if (Models.gtcrnReady(context)) {
+                            useAiDenoiser = true
+                            settings.useAiDenoiser = true
+                        } else {
+                            message = "AI 노이즈 제거 모델(0.5MB)을 내려받는 중…"
+                            Models.downloadGtcrn(context) {
+                                useAiDenoiser = true
+                                settings.useAiDenoiser = true
+                                message = "✨ AI 노이즈 제거(GTCRN)가 활성화되었어요!"
+                            }
+                        }
+                    } else {
+                        useAiDenoiser = false
+                        settings.useAiDenoiser = false
+                    }
+                }
+            }
+        }
+
+        // 5.5. Unified Model Storage & Deletion Manager
+        item {
+            val totalBytes = sttSizes.values.sum() + llmSizes.values.sum() + if (gtcrnInstalled) 535_638L else 0L
+            val unusedStt = sttSizes.keys.filter { it != sttModel }
+            val unusedLlm = llmSizes.keys.filter { it != localLlmId }
+            val hasUnused = unusedStt.isNotEmpty() || unusedLlm.isNotEmpty()
+
+            HorizontalDivider()
+            OutlinedCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("💾 설치된 모델 · 저장공간 관리", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            formatBytesMb(totalBytes),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    if (sttSizes.isEmpty() && llmSizes.isEmpty() && !gtcrnInstalled) {
+                        Text("설치된 AI 모델이 없습니다.", style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        if (hasUnused) {
+                            OutlinedButton(
+                                enabled = !sttDownload.inProgress && !llmDownload.inProgress,
+                                onClick = {
+                                    var freed = 0L
+                                    for (m in unusedStt) {
+                                        freed += Models.deleteAsrFiles(context, m)
+                                    }
+                                    for (id in unusedLlm) {
+                                        val sz = llmSizes[id] ?: 0L
+                                        if (LocalLlmModels.delete(context, id)) freed += sz
+                                    }
+                                    message = if (freed > 0L) {
+                                        "미사용 모델 정리 완료! ${formatBytesMb(freed)} 용량을 확보했어요."
+                                    } else {
+                                        "정리할 미사용 모델이 없어요."
+                                    }
+                                },
+                            ) { Text("🧹 사용 안 하는 모델 일괄 정리") }
+                        }
+
+                        sttSizes.entries.forEach { (model, bytes) ->
+                            val isCurrent = model == sttModel
+                            val canDelete = !(running && isCurrent) && !sttDownload.inProgress
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        "🎙 ${model.label.substringBefore(" (")}" + if (isCurrent) " (사용 중)" else "",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                    Text(formatBytesMb(bytes), style = MaterialTheme.typography.labelSmall)
+                                }
+                                TextButton(
+                                    enabled = canDelete,
+                                    onClick = {
+                                        val freed = Models.deleteAsrFiles(context, model)
+                                        message = "${model.label.substringBefore(" (")} 삭제 완료 (${formatBytesMb(freed)} 확보)"
+                                    },
+                                ) { Text("삭제") }
+                            }
+                        }
+
+                        if (gtcrnInstalled) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        "✨ AI 노이즈 제거 (GTCRN)" + if (useAiDenoiser) " (켜짐)" else "",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                    Text("0.5 MB", style = MaterialTheme.typography.labelSmall)
+                                }
+                                TextButton(
+                                    enabled = !running,
+                                    onClick = {
+                                        useAiDenoiser = false
+                                        settings.useAiDenoiser = false
+                                        Models.deleteGtcrn(context)
+                                        message = "GTCRN 노이즈 제거 모델을 삭제했어요."
+                                    },
+                                ) { Text("삭제") }
+                            }
+                        }
+
+                        llmSizes.entries.forEach { (id, bytes) ->
+                            val preset = LocalLlmModels.presetById(id)
+                            val isCurrent = id == localLlmId
+                            val canDelete = !(patternRunning && isCurrent) && !llmDownload.inProgress
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        "🧠 ${preset.displayName.substringBefore(" (")}" + if (isCurrent) " (사용 중)" else "",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                    Text(formatBytesMb(bytes), style = MaterialTheme.typography.labelSmall)
+                                }
+                                TextButton(
+                                    enabled = canDelete,
+                                    onClick = {
+                                        if (LocalLlmModels.delete(context, id)) {
+                                            message = "${preset.displayName.substringBefore(" (")} 삭제 완료 (${formatBytesMb(bytes)} 확보)"
+                                        } else {
+                                            message = "모델이 사용 중이라 지금 삭제할 수 없어요."
+                                        }
+                                    },
+                                ) { Text("삭제") }
                             }
                         }
                     }
@@ -911,6 +1064,18 @@ private fun LocalLlmSelector(
             checked = chargingOnly,
             onChange = onToggleChargingOnly,
         )
+    }
+}
+
+private fun formatBytesMb(bytes: Long): String {
+    if (bytes <= 0L) return "0 MB"
+    val mb = bytes / (1024.0 * 1024.0)
+    return if (mb >= 1024.0) {
+        "${"%.2f".format(mb / 1024.0)} GB"
+    } else if (mb >= 10.0) {
+        "${"%.0f".format(mb)} MB"
+    } else {
+        "${"%.1f".format(mb)} MB"
     }
 }
 

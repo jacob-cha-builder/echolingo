@@ -9,6 +9,15 @@ data class PatchNoteEntry(
 object PatchNotes {
     val HISTORY: List<PatchNoteEntry> = listOf(
         PatchNoteEntry(
+            version = "0.6.2",
+            title = "Qwen3-ASR · AI 노이즈 제거(GTCRN) · 모델 저장공간 관리",
+            items = listOf(
+                "최신 차세대 LLM 기반 STT 모델 'Qwen3-ASR 0.6B (int8, ~940MB)' 추가",
+                "AI 신경망 노이즈·울림 제거기 'GTCRN (0.5MB)' 토글 추가 (기본 OFF · 켜면 자동 다운로드, 마이크 볼륨 저하 없이 소음/울림만 제거)",
+                "💾 설치된 모델 · 저장공간 관리 카드 추가: STT·LLM 모델별 실제 용량(MB/GB) 표시, 개별 원탭 삭제, '사용 안 하는 모델 일괄 정리' 버튼 지원",
+            ),
+        ),
+        PatchNoteEntry(
             version = "0.6.1",
             title = "Whisper 수음 보정 · 3단계 난이도 · 상단 알림 강화",
             items = listOf(

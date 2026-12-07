@@ -4,9 +4,14 @@ import android.content.Context
 import com.jacob.echolingo.data.Settings
 import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.OfflineModelConfig
+import com.k2fsa.sherpa.onnx.OfflineQwen3AsrModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
+import com.k2fsa.sherpa.onnx.OfflineSpeechDenoiser
+import com.k2fsa.sherpa.onnx.OfflineSpeechDenoiserConfig
+import com.k2fsa.sherpa.onnx.OfflineSpeechDenoiserGtcrnModelConfig
+import com.k2fsa.sherpa.onnx.OfflineSpeechDenoiserModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTransducerModelConfig
 import com.k2fsa.sherpa.onnx.OfflineWhisperModelConfig
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
@@ -31,6 +36,7 @@ class SpeechEngine private constructor(private val context: Context) {
     private var recognizerRef: OfflineRecognizer? = null
     private var loadedSttModel: SttModel? = null
     private var speakerRef: SpeakerEmbeddingExtractor? = null
+    private var denoiserRef: OfflineSpeechDenoiser? = null
     @Volatile
     private var closed = false
 
@@ -51,8 +57,18 @@ class SpeechEngine private constructor(private val context: Context) {
 
     private fun buildRecognizer(model: SttModel): OfflineRecognizer {
         val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-        val featureDim = if (model == SttModel.WHISPER_TURBO) 128 else 80
+        val featureDim = if (model == SttModel.WHISPER_TURBO || model == SttModel.QWEN3_ASR) 128 else 80
         val modelConfig = when (model) {
+            SttModel.QWEN3_ASR -> OfflineModelConfig(
+                qwen3Asr = OfflineQwen3AsrModelConfig(
+                    convFrontend = Models.path(context, Models.QWEN3_CONV),
+                    encoder = Models.path(context, Models.QWEN3_ENC),
+                    decoder = Models.path(context, Models.QWEN3_DEC),
+                    tokenizer = Models.qwen3TokenizerDir(context),
+                ),
+                tokens = "",
+                numThreads = threads,
+            )
             SttModel.WHISPER_TURBO -> OfflineModelConfig(
                 whisper = OfflineWhisperModelConfig(
                     encoder = Models.path(context, Models.WHISPER_TURBO_ENC),
@@ -172,6 +188,26 @@ class SpeechEngine private constructor(private val context: Context) {
     }
 
     @Synchronized
+    fun denoise(samples: FloatArray): FloatArray {
+        if (closed || samples.isEmpty() || !Models.gtcrnReady(context)) return samples
+        return runCatching {
+            val dn = denoiserRef ?: OfflineSpeechDenoiser(
+                assetManager = null,
+                config = OfflineSpeechDenoiserConfig(
+                    model = OfflineSpeechDenoiserModelConfig(
+                        gtcrn = OfflineSpeechDenoiserGtcrnModelConfig(
+                            model = Models.path(context, Models.GTCRN),
+                        ),
+                        numThreads = 2,
+                    ),
+                ),
+            ).also { denoiserRef = it }
+            val out = dn.run(samples, SAMPLE_RATE).samples
+            if (out.isNotEmpty()) out else samples
+        }.getOrDefault(samples)
+    }
+
+    @Synchronized
     private fun close() {
         if (closed) return
         closed = true
@@ -180,6 +216,8 @@ class SpeechEngine private constructor(private val context: Context) {
         loadedSttModel = null
         runCatching { speakerRef?.release() }
         speakerRef = null
+        runCatching { denoiserRef?.release() }
+        denoiserRef = null
     }
 
     companion object {
@@ -211,7 +249,7 @@ class SpeechEngine private constructor(private val context: Context) {
             detectedEvent: String,
             durationSec: Float,
         ): Transcript {
-            if (model == SttModel.WHISPER_TURBO || model == SttModel.WHISPER_SMALL) {
+            if (model == SttModel.QWEN3_ASR || model == SttModel.WHISPER_TURBO || model == SttModel.WHISPER_SMALL) {
                 val cleaned = text
                     .replace(SPECIAL_TAG_REGEX, " ")
                     .replace(Regex("\\s+"), " ")
