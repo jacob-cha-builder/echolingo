@@ -5,6 +5,17 @@ import com.jacob.echolingo.llm.LocalLlmModels
 import com.jacob.echolingo.speech.SttModel
 import java.time.LocalDate
 
+enum class PracticeDifficulty(val id: String, val label: String, val hint: String) {
+    EASY("easy", "🌱 입문", "청크 블록·힌트 자동 표시·여유 시간"),
+    NORMAL("normal", "🌿 중급", "단어 블록·함정 1개·표준 60초"),
+    HARD("hard", "🔥 고급", "긴 문장 우선·함정 3개·힌트 숨김·45초 1.5배"),
+    ;
+
+    companion object {
+        fun fromId(id: String?): PracticeDifficulty = entries.firstOrNull { it.id == id } ?: NORMAL
+    }
+}
+
 class Settings(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
@@ -56,6 +67,23 @@ class Settings(context: Context) {
     var minRecognitionScore: Float
         get() = prefs.getFloat("min_recognition_score", 0.55f).coerceIn(0.35f, 0.85f)
         set(v) = prefs.edit().putFloat("min_recognition_score", v.coerceIn(0.35f, 0.85f)).apply()
+
+    // Opt-in high mic boost (default OFF per audio guardrail) for distant/quiet desk placement.
+    var micHighBoost: Boolean
+        get() = prefs.getBoolean("mic_high_boost", false)
+        set(v) = prefs.edit().putBoolean("mic_high_boost", v).apply()
+
+    var practiceDifficulty: PracticeDifficulty
+        get() = PracticeDifficulty.fromId(prefs.getString("practice_difficulty", null))
+        set(v) = prefs.edit().putString("practice_difficulty", v.id).apply()
+
+    var notificationsEnabled: Boolean
+        get() = prefs.getBoolean("notifications_enabled", true)
+        set(v) = prefs.edit().putBoolean("notifications_enabled", v).apply()
+
+    var lastReminderDate: String
+        get() = prefs.getString("last_reminder_date", "") ?: ""
+        set(v) = prefs.edit().putString("last_reminder_date", v).apply()
 
     var voiceprint: FloatArray?
         get() {

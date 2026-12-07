@@ -31,6 +31,7 @@ import com.jacob.echolingo.speech.SpeechEngine
 import com.jacob.echolingo.speech.micRecord
 import com.jacob.echolingo.speech.playbackRecord
 import com.jacob.echolingo.speech.streamSpeechSegments
+import com.jacob.echolingo.work.PatternWorker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +44,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.math.abs
+import kotlin.math.tanh
 
 class CaptureService : LifecycleService() {
 
@@ -67,6 +69,10 @@ class CaptureService : LifecycleService() {
     private var mediaFlushJob: Job? = null
     private var cachedVoiceprintVersion = -1
     private var cachedVoiceprint: FloatArray? = null
+    @Volatile
+    private var userPaused: Boolean = false
+    @Volatile
+    private var lastCapturedLine: String? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
@@ -75,6 +81,7 @@ class CaptureService : LifecycleService() {
         when (intent?.action) {
             ACTION_STOP_MIC -> {
                 settings.micKeepRunning = false
+                userPaused = false
                 stopMicCapture()
                 updateForegroundOrStop()
                 return if (_micActive.value) START_STICKY else START_NOT_STICKY
@@ -83,6 +90,24 @@ class CaptureService : LifecycleService() {
                 stopPlaybackCapture()
                 updateForegroundOrStop()
                 return if (_micActive.value) START_STICKY else START_NOT_STICKY
+            }
+            ACTION_TOGGLE_PAUSE -> {
+                userPaused = !userPaused
+                _status.value = if (userPaused) "⏸ 상단 알림에서 일시중지됨" else activeStatusText()
+                updateForegroundNotification()
+                return if (_micActive.value) START_STICKY else START_NOT_STICKY
+            }
+            ACTION_REFINE_NOW -> {
+                PatternWorker.runNow(this)
+                _status.value = "🧩 상단 알림에서 패턴 정제 시작됨"
+                updateForegroundNotification()
+                return if (_micActive.value) START_STICKY else START_NOT_STICKY
+            }
+            ACTION_STOP_ALL -> {
+                settings.micKeepRunning = false
+                userPaused = false
+                stopSelf()
+                return START_NOT_STICKY
             }
         }
 
@@ -165,7 +190,7 @@ class CaptureService : LifecycleService() {
                     vadThreshold = 0.38f,
                     minSilenceDuration = 0.60f,
                     useNoiseSuppressor = false,
-                    isPaused = { studyMicPaused },
+                    isPaused = { studyMicPaused || userPaused },
                     onLevel = { _micLevel.value = it },
                     onRms = { _micRms.value = it },
                 ) { handleSegment(engine, it, fromMedia = false) }
@@ -338,7 +363,7 @@ class CaptureService : LifecycleService() {
                     _debugInfo.value = "제외: $distantReason"
                     return
                 }
-                normalizeQuietMic(samples)
+                enhanceSpeechForStt(samples, rawAudio.speechRms, highBoost = settings.micHighBoost)
             }
 
             asrLock.withLock {
@@ -468,7 +493,10 @@ class CaptureService : LifecycleService() {
             val last = toInsert.last()
             val prefix = if (fromMedia) "📺" else if (last.source == Source.ME) "🙋" else "👥"
             val suffix = if (toInsert.size > 1) " (+${toInsert.size - 1}문장 분리)" else ""
-            _status.value = "최근 수집: $prefix ${last.text.take(36)}$suffix"
+            val line = "$prefix ${last.text.take(36)}$suffix"
+            _status.value = "최근 수집: $line"
+            lastCapturedLine = line
+            refreshNotificationSilently()
         } else if (trailingToSchedule == null) {
             _debugInfo.value = "짧은 말/추임새 제외: ${newText.take(16)}"
         }
@@ -494,7 +522,10 @@ class CaptureService : LifecycleService() {
             val u = Utterance(text = frag.text, source = frag.source, lang = frag.lang, createdAt = frag.updatedAt)
             AppDatabase.get(this).utterances().insert(u)
             val prefix = if (fromMedia) "📺" else if (u.source == Source.ME) "🙋" else "👥"
-            _status.value = "최근 수집: $prefix ${u.text.take(40)}"
+            val line = "$prefix ${u.text.take(40)}"
+            _status.value = "최근 수집: $line"
+            lastCapturedLine = line
+            refreshNotificationSilently()
         }
     }
 
@@ -504,18 +535,51 @@ class CaptureService : LifecycleService() {
         }
     }
 
-    private fun normalizeQuietMic(samples: FloatArray) {
-        var peak = 0f
-        for (s in samples) {
-            val a = abs(s)
-            if (a > peak) peak = a
+    /**
+     * Pure-software speech pre-conditioning for Whisper/SenseVoice (keeps raw AudioSource.MIC intact):
+     * 1) Removes DC bias and <85 Hz rumble (AC/fan hum, hand/desk thumps) via 1st-order high-pass filter.
+     * 2) Levels speech using active speech RMS (immune to 1ms plosive spikes!) + smooth tanh soft-limiter.
+     */
+    private fun enhanceSpeechForStt(samples: FloatArray, speechRms: Float, highBoost: Boolean) {
+        if (samples.isEmpty()) return
+        // 1. Remove DC offset + 85Hz high-pass filter (alpha = 0.967 at 16kHz)
+        var mean = 0.0
+        for (s in samples) mean += s
+        val dc = (mean / samples.size).toFloat()
+        val alpha = 0.967f
+        var prevIn = samples[0] - dc
+        var prevOut = 0f
+        samples[0] = 0f
+        for (i in 1 until samples.size) {
+            val cur = samples[i] - dc
+            val hp = alpha * (prevOut + cur - prevIn)
+            samples[i] = hp
+            prevIn = cur
+            prevOut = hp
         }
-        // Lift accepted close speech to optimal STT amplitude; distant weak audio is already rejected above.
-        if (peak in 0.020f..0.45f) {
-            val gain = (0.65f / peak).coerceAtMost(4.0f)
-            for (i in samples.indices) {
-                samples[i] = (samples[i] * gain).coerceIn(-1f, 1f)
+
+        // 2. RMS-targeted automatic leveling + soft limiter (optimal Whisper RMS ~0.15f)
+        if (speechRms > 0.003f) {
+            val targetRms = if (highBoost) 0.19f else 0.15f
+            val maxGain = if (highBoost) 8.5f else 6.0f
+            val gain = (targetRms / speechRms).coerceIn(1.0f, maxGain)
+            if (gain > 1.05f) {
+                for (i in samples.indices) {
+                    val v = samples[i] * gain
+                    // Smooth soft-clip above ±0.80 so loud syllables never distort harshly
+                    samples[i] = if (abs(v) > 0.80f) tanh(v.toDouble()).toFloat() else v
+                }
             }
+        }
+    }
+
+    private fun refreshNotificationSilently() {
+        val mic = _micActive.value
+        val media = _mediaActive.value
+        if (!mic && !media) return
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(NOTIFICATION_ID, buildNotification(mic, media))
         }
     }
 
@@ -554,20 +618,52 @@ class CaptureService : LifecycleService() {
             NotificationChannel(CHANNEL_ID, "말소리 수집", NotificationManager.IMPORTANCE_LOW),
         )
         val open = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
+            this,
+            0,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val togglePausePi = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, CaptureService::class.java).setAction(ACTION_TOGGLE_PAUSE),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val refinePi = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, CaptureService::class.java).setAction(ACTION_REFINE_NOW),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val stopPi = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, CaptureService::class.java).setAction(ACTION_STOP_ALL),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+
         val title = when {
+            userPaused -> "EchoLingo 일시중지됨"
             withMic && withMedia -> "EchoLingo 수집 중 (마이크 + 폰 소리)"
             withMedia -> "EchoLingo 수집 중 (폰 소리)"
             else -> "EchoLingo 수집 중 (마이크)"
         }
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val body = lastCapturedLine?.let { "최근: $it" }
+            ?: "말소리를 텍스트로만 저장하고 오디오는 바로 폐기합니다"
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_echolingo)
             .setContentTitle(title)
-            .setContentText("말소리를 텍스트로만 저장하고 오디오는 바로 폐기합니다")
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setContentIntent(open)
-            .build()
+        if (withMic) {
+            builder.addAction(0, if (userPaused) "▶ 재개" else "⏸ 일시중지", togglePausePi)
+        }
+        builder.addAction(0, "🧩 지금 정제", refinePi)
+        builder.addAction(0, "■ 중지", stopPi)
+        return builder.build()
     }
 
     companion object {
@@ -581,6 +677,9 @@ class CaptureService : LifecycleService() {
         private const val ACTION_STOP_MIC = "com.jacob.echolingo.STOP_MIC"
         private const val ACTION_START_MEDIA = "com.jacob.echolingo.START_MEDIA"
         private const val ACTION_STOP_MEDIA = "com.jacob.echolingo.STOP_MEDIA"
+        private const val ACTION_TOGGLE_PAUSE = "com.jacob.echolingo.TOGGLE_PAUSE"
+        private const val ACTION_REFINE_NOW = "com.jacob.echolingo.REFINE_NOW"
+        private const val ACTION_STOP_ALL = "com.jacob.echolingo.STOP_ALL"
 
         private val shutdownScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 

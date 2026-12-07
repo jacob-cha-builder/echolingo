@@ -147,6 +147,15 @@ class PatternWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 val dailyCards = DailyDeckManager.loadOrCreateToday(db)
                 preCacheDailyTopics(db, coach, dailyCards.map { it.pattern }, deadline)
 
+                if (added > 0 || boosted > 0) {
+                    StudyNotifications.notifyNewPatterns(
+                        context = applicationContext,
+                        added = added,
+                        boosted = boosted,
+                        sample = dailyCards.firstOrNull()?.pattern,
+                    )
+                }
+
                 db.utterances().prune(System.currentTimeMillis() - TimeUnit.DAYS.toMillis(KEEP_DAYS))
             }
         } catch (e: CancellationException) {

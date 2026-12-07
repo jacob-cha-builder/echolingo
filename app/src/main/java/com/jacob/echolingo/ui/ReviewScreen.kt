@@ -43,6 +43,7 @@ import com.jacob.echolingo.data.AppDatabase
 import com.jacob.echolingo.data.DailyDeckManager
 import com.jacob.echolingo.data.Example
 import com.jacob.echolingo.data.Pattern
+import com.jacob.echolingo.data.PracticeDifficulty
 import com.jacob.echolingo.data.Settings
 import com.jacob.echolingo.data.UtteranceFilter
 import com.jacob.echolingo.data.examples
@@ -53,20 +54,22 @@ import com.jacob.echolingo.study.review
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private enum class PracticeMode(val label: String) {
     SPEAK("🎤 말하기"),
     BUILDER("🧩 블록 조립"),
-    BLITZ("⚡ 60초 챌린지"),
+    BLITZ("⚡ 스피드 챌린지"),
     SHADOW("🎧 자동 쉐도잉"),
 }
 
-private data class WordChipItem(val id: Int, val word: String)
+private data class WordChipItem(val id: Int, val text: String)
 
 private data class BlitzQuestion(
     val pattern: Pattern,
     val promptKo: String,
+    val hintTemplate: String,
     val correctEn: String,
     val choices: List<String>,
 )
@@ -78,6 +81,7 @@ fun ReviewScreen(db: AppDatabase, settings: Settings, coach: Coach, speak: (Stri
     var dailyCards by remember { mutableStateOf<List<DailyDeckManager.DailyCard>?>(null) }
     var allPatterns by remember { mutableStateOf<List<Pattern>>(emptyList()) }
     var mode by remember { mutableStateOf(PracticeMode.SPEAK) }
+    var difficulty by remember { mutableStateOf(settings.practiceDifficulty) }
 
     // Gamification state backed by Settings
     var totalXp by remember { mutableIntStateOf(settings.totalXp) }
@@ -89,8 +93,13 @@ fun ReviewScreen(db: AppDatabase, settings: Settings, coach: Coach, speak: (Stri
     fun gainXp(baseXp: Int, hit: Boolean) {
         if (hit) {
             combo++
-            val bonus = ((combo - 1).coerceAtMost(5)) * 2
-            val gained = baseXp + bonus
+            val diffBonus = when (difficulty) {
+                PracticeDifficulty.EASY -> 0
+                PracticeDifficulty.NORMAL -> 2
+                PracticeDifficulty.HARD -> 5
+            }
+            val comboBonus = ((combo - 1).coerceAtMost(5)) * 2
+            val gained = baseXp + diffBonus + comboBonus
             totalXp = settings.awardXp(gained)
             todayXp = settings.todayXp()
             streakDays = settings.activeStreakDays()
@@ -112,10 +121,10 @@ fun ReviewScreen(db: AppDatabase, settings: Settings, coach: Coach, speak: (Stri
     val cards = dailyCards
     val level = remember(totalXp) { settings.levelInfo() }
 
-    Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         // Compact Gamification Status Header
         OutlinedCard(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -158,7 +167,7 @@ fun ReviewScreen(db: AppDatabase, settings: Settings, coach: Coach, speak: (Stri
             }
             cards.isEmpty() -> {
                 InfoCard(
-                    "아직 오늘의 패턴이 없어요.\n수집 탭에서 말소리를 모으고 '지금 패턴화'를 누르면 매일 10패턴이 캐싱되어 4가지 재미있는 모드로 바로 연습할 수 있습니다.",
+                    "아직 오늘의 패턴이 없어요.\n수집 탭에서 말소리를 모으고 '지금 패턴화'를 누르면 매일 10패턴이 캐싱되어 4가지 모드로 바로 연습할 수 있습니다.",
                 )
                 OutlinedButton(onClick = { scope.launch { loadToday() } }) { Text("새로고침") }
             }
@@ -166,7 +175,7 @@ fun ReviewScreen(db: AppDatabase, settings: Settings, coach: Coach, speak: (Stri
                 // Mode Selector Chips
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     PracticeMode.entries.forEach { m ->
                         FilterChip(
@@ -177,10 +186,34 @@ fun ReviewScreen(db: AppDatabase, settings: Settings, coach: Coach, speak: (Stri
                     }
                 }
 
+                // Difficulty Selector Row (adapts existing sentences in 0ms!)
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    PracticeDifficulty.entries.forEach { d ->
+                        FilterChip(
+                            selected = difficulty == d,
+                            onClick = {
+                                difficulty = d
+                                settings.practiceDifficulty = d
+                            },
+                            label = { Text(d.label) },
+                        )
+                    }
+                }
+                Text(
+                    "난이도: ${difficulty.hint}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
                 when (mode) {
                     PracticeMode.SPEAK -> SpeakPracticeMode(
                         db = db,
                         cards = cards,
+                        difficulty = difficulty,
                         coach = coach,
                         speak = speak,
                         onCardsUpdated = { dailyCards = it },
@@ -190,6 +223,7 @@ fun ReviewScreen(db: AppDatabase, settings: Settings, coach: Coach, speak: (Stri
                     PracticeMode.BUILDER -> BlockBuilderMode(
                         db = db,
                         cards = cards,
+                        difficulty = difficulty,
                         speak = speak,
                         onCardsUpdated = { dailyCards = it },
                         onAwardXp = ::gainXp,
@@ -199,12 +233,14 @@ fun ReviewScreen(db: AppDatabase, settings: Settings, coach: Coach, speak: (Stri
                         settings = settings,
                         cards = cards,
                         allPatterns = allPatterns,
+                        difficulty = difficulty,
                         speak = speak,
                         onAwardXp = ::gainXp,
                     )
                     PracticeMode.SHADOW -> AutoShadowingMode(
                         db = db,
                         cards = cards,
+                        difficulty = difficulty,
                         speak = speak,
                         onAwardXp = ::gainXp,
                     )
@@ -218,6 +254,7 @@ fun ReviewScreen(db: AppDatabase, settings: Settings, coach: Coach, speak: (Stri
 private fun SpeakPracticeMode(
     db: AppDatabase,
     cards: List<DailyDeckManager.DailyCard>,
+    difficulty: PracticeDifficulty,
     coach: Coach,
     speak: (String) -> Unit,
     onCardsUpdated: (List<DailyDeckManager.DailyCard>) -> Unit,
@@ -236,7 +273,7 @@ private fun SpeakPracticeMode(
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("🎉 오늘의 ${cards.size}패턴 ${round}회독 완료!", style = MaterialTheme.typography.titleLarge)
                 Text(
-                    "오늘 누적 ${totalPractices}회 연습했어요. 2회독 이상 소리 내어 말하거나 블록 조립·60초 챌린지로 굳혀보세요!",
+                    "오늘 누적 ${totalPractices}회 연습했어요. 난이도를 올리거나 블록 조립·스피드 챌린지로 굳혀보세요!",
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 Button(onClick = {
@@ -273,9 +310,10 @@ private fun SpeakPracticeMode(
         modifier = Modifier.fillMaxWidth(),
     )
 
-    key(current.pattern.id, cardEpoch) {
+    key(current.pattern.id, cardEpoch, difficulty) {
         ReviewCard(
             card = current,
+            difficulty = difficulty,
             coach = coach,
             speak = speak,
             grading = grading,
@@ -311,6 +349,7 @@ private fun SpeakPracticeMode(
 @Composable
 private fun ReviewCard(
     card: DailyDeckManager.DailyCard,
+    difficulty: PracticeDifficulty,
     coach: Coach,
     speak: (String) -> Unit,
     grading: Boolean,
@@ -319,8 +358,8 @@ private fun ReviewCard(
     val pattern = card.pattern
     val scope = rememberCoroutineScope()
     val busyStatus by LocalLlmEngine.busyStatus.collectAsStateWithLifecycle()
-    val example = remember { pickExample(pattern) }
-    var showHint by remember { mutableStateOf(false) }
+    val example = remember(pattern.id, difficulty) { pickExampleForDifficulty(pattern, difficulty) }
+    var showHint by remember(difficulty) { mutableStateOf(difficulty == PracticeDifficulty.EASY) }
     var revealed by remember { mutableStateOf(false) }
     var answer by remember { mutableStateOf<String?>(null) }
     var quickCheck by remember { mutableStateOf<UtteranceFilter.QuickCheckResult?>(null) }
@@ -347,8 +386,8 @@ private fun ReviewCard(
             Text("내 원래 발화: ${pattern.originKo}", style = MaterialTheme.typography.bodySmall)
         }
         if (showHint) {
-            Text("패턴: ${pattern.template}", style = MaterialTheme.typography.titleMedium)
-        } else {
+            Text("💡 패턴: ${pattern.template}", style = MaterialTheme.typography.titleMedium)
+        } else if (difficulty != PracticeDifficulty.HARD) {
             TextButton(onClick = { showHint = true }) { Text("패턴 힌트 보기") }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -413,12 +452,13 @@ private fun ReviewCard(
     }
 }
 
-/** Duolingo-style tap-to-build English sentence game (great in quiet places like subway/office). */
+/** Duolingo-style tap-to-build English sentence game adapted by difficulty using existing sentences. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun BlockBuilderMode(
     db: AppDatabase,
     cards: List<DailyDeckManager.DailyCard>,
+    difficulty: PracticeDifficulty,
     speak: (String) -> Unit,
     onCardsUpdated: (List<DailyDeckManager.DailyCard>) -> Unit,
     onAwardXp: (Int, Boolean) -> Unit,
@@ -427,36 +467,81 @@ private fun BlockBuilderMode(
     var index by remember { mutableIntStateOf(0) }
     var puzzleEpoch by remember { mutableIntStateOf(0) }
     val current = cards[index % cards.size]
-    val example = remember(current.pattern.id, puzzleEpoch) { pickExample(current.pattern) }
-
-    val targetWords = remember(example.en) { tokenizeSentence(example.en) }
-    val allChips = remember(current.pattern.id, example.en, puzzleEpoch) {
-        val distractors = cards
-            .filter { it.pattern.id != current.pattern.id }
-            .flatMap { tokenizeSentence(pickExample(it.pattern).en) }
-            .filter { w -> targetWords.none { it.equals(w, ignoreCase = true) } }
-            .distinct()
-            .shuffled()
-            .take(2)
-        (targetWords + distractors).shuffled().mapIndexed { idx, w -> WordChipItem(idx, w) }
+    val example = remember(current.pattern.id, puzzleEpoch, difficulty) {
+        pickExampleForDifficulty(current.pattern, difficulty)
     }
 
-    var selectedIds by remember(current.pattern.id, puzzleEpoch) { mutableStateOf<List<Int>>(emptyList()) }
-    var resultState by remember(current.pattern.id, puzzleEpoch) { mutableStateOf<Boolean?>(null) }
+    // Easy: chunk pairs (3-4 easy blocks, 0 distractors, first chunk prefilled)
+    // Normal: single words + 1 distractor; Hard: single words + 3 distractors & no hint!
+    val targetBlocks = remember(example.en, difficulty) {
+        val words = tokenizeSentence(example.en)
+        if (difficulty == PracticeDifficulty.EASY && words.size >= 4) {
+            words.chunked(2).map { it.joinToString(" ") }
+        } else {
+            words
+        }
+    }
+    val allChips = remember(current.pattern.id, example.en, puzzleEpoch, difficulty) {
+        val distractorCount = when (difficulty) {
+            PracticeDifficulty.EASY -> 0
+            PracticeDifficulty.NORMAL -> 1
+            PracticeDifficulty.HARD -> 3
+        }
+        val distractors = if (distractorCount == 0) {
+            emptyList()
+        } else {
+            cards
+                .filter { it.pattern.id != current.pattern.id }
+                .flatMap { tokenizeSentence(pickExampleForDifficulty(it.pattern, difficulty).en) }
+                .filter { w -> targetBlocks.none { it.equals(w, ignoreCase = true) } }
+                .distinct()
+                .shuffled()
+                .take(distractorCount)
+        }
+        if (difficulty == PracticeDifficulty.EASY && targetBlocks.size >= 2) {
+            // Keep first chunk pinned at id=0 so Easy mode pre-fills the opening block!
+            val first = WordChipItem(0, targetBlocks.first())
+            val rest = targetBlocks.drop(1).shuffled().mapIndexed { idx, w -> WordChipItem(idx + 1, w) }
+            listOf(first) + rest
+        } else {
+            (targetBlocks + distractors).shuffled().mapIndexed { idx, w -> WordChipItem(idx, w) }
+        }
+    }
+
+    var selectedIds by remember(current.pattern.id, puzzleEpoch, difficulty) {
+        mutableStateOf(
+            if (difficulty == PracticeDifficulty.EASY && targetBlocks.size >= 2) listOf(0) else emptyList(),
+        )
+    }
+    var showHint by remember(current.pattern.id, puzzleEpoch, difficulty) {
+        mutableStateOf(difficulty == PracticeDifficulty.EASY)
+    }
+    var resultState by remember(current.pattern.id, puzzleEpoch, difficulty) { mutableStateOf<Boolean?>(null) }
 
     val selectedChips = selectedIds.mapNotNull { id -> allChips.firstOrNull { it.id == id } }
     val poolChips = allChips.filter { it.id !in selectedIds }
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("🧩 단어 블록 조립 (${(index % cards.size) + 1}/${cards.size})", style = MaterialTheme.typography.labelLarge)
-            Text("지하철·조용한 곳 추천", style = MaterialTheme.typography.labelSmall)
+            Text("🧩 문장 블록 조립 (${(index % cards.size) + 1}/${cards.size})", style = MaterialTheme.typography.labelLarge)
+            Text(
+                when (difficulty) {
+                    PracticeDifficulty.EASY -> "청크 모드 · 첫 블록 제공"
+                    PracticeDifficulty.NORMAL -> "함정 단어 1개 포함"
+                    PracticeDifficulty.HARD -> "함정 단어 3개 · 힌트 없음"
+                },
+                style = MaterialTheme.typography.labelSmall,
+            )
         }
         Text(example.ko.ifBlank { current.pattern.meaningKo }, style = MaterialTheme.typography.headlineSmall)
-        Text("패턴 힌트: ${current.pattern.template}", style = MaterialTheme.typography.bodySmall)
+        if (showHint) {
+            Text("💡 패턴 힌트: ${current.pattern.template}", style = MaterialTheme.typography.bodySmall)
+        } else if (difficulty == PracticeDifficulty.NORMAL) {
+            TextButton(onClick = { showHint = true }) { Text("패턴 힌트 보기") }
+        }
 
         // Answer Tray
         OutlinedCard(Modifier.fillMaxWidth()) {
@@ -464,7 +549,7 @@ private fun BlockBuilderMode(
                 Text("내 문장 (탭해서 취소)", style = MaterialTheme.typography.labelSmall)
                 if (selectedChips.isEmpty()) {
                     Text(
-                        "아래 단어 블록을 순서대로 눌러 문장을 완성해 보세요.",
+                        "아래 블록을 순서대로 눌러 문장을 완성해 보세요.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -480,7 +565,7 @@ private fun BlockBuilderMode(
                                         selectedIds = selectedIds - chip.id
                                     }
                                 },
-                                label = { Text(chip.word) },
+                                label = { Text(chip.text) },
                             )
                         }
                     }
@@ -500,7 +585,7 @@ private fun BlockBuilderMode(
                             selectedIds = selectedIds + chip.id
                         }
                     },
-                    label = { Text(chip.word) },
+                    label = { Text(chip.text) },
                 )
             }
         }
@@ -511,12 +596,12 @@ private fun BlockBuilderMode(
                     Button(
                         enabled = selectedChips.isNotEmpty(),
                         onClick = {
-                            val built = selectedChips.joinToString(" ") { it.word }
-                            val ok = normalizeForCompare(built) == normalizeForCompare(targetWords.joinToString(" "))
+                            val built = selectedChips.joinToString(" ") { it.text }
+                            val ok = normalizeForCompare(built) == normalizeForCompare(targetBlocks.joinToString(" "))
                             resultState = ok
                             if (ok) {
                                 speak(example.en)
-                                onAwardXp(15, true)
+                                onAwardXp(if (difficulty == PracticeDifficulty.HARD) 20 else 15, true)
                                 scope.launch {
                                     DailyDeckManager.recordPractice(db, current.pattern.id)
                                     val updated = current.copy(practiceCount = current.practiceCount + 1)
@@ -547,7 +632,7 @@ private fun BlockBuilderMode(
                 InfoCard("❌ 아깝네요! 정답: \"${example.en}\"")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = {
-                        selectedIds = emptyList()
+                        selectedIds = if (difficulty == PracticeDifficulty.EASY && targetBlocks.size >= 2) listOf(0) else emptyList()
                         resultState = null
                     }) { Text("다시 조립") }
                     OutlinedButton(onClick = { speak(example.en) }) { Text("▶ 발음 듣기") }
@@ -561,13 +646,14 @@ private fun BlockBuilderMode(
     }
 }
 
-/** 60-second arcade speed-matching blitz with combo multiplier and persisted personal high score. */
+/** Time-attack speed-matching blitz adapted by difficulty (75s/3-choice, 60s/4-choice, 45s/1.5x). */
 @Composable
 private fun BlitzChallengeMode(
     db: AppDatabase,
     settings: Settings,
     cards: List<DailyDeckManager.DailyCard>,
     allPatterns: List<Pattern>,
+    difficulty: PracticeDifficulty,
     speak: (String) -> Unit,
     onAwardXp: (Int, Boolean) -> Unit,
 ) {
@@ -575,9 +661,16 @@ private fun BlitzChallengeMode(
     val pool = remember(cards, allPatterns) {
         (cards.map { it.pattern } + allPatterns).distinctBy { it.id }
     }
+    val totalDuration = when (difficulty) {
+        PracticeDifficulty.EASY -> 75
+        PracticeDifficulty.NORMAL -> 60
+        PracticeDifficulty.HARD -> 45
+    }
+    val choiceCount = if (difficulty == PracticeDifficulty.EASY) 3 else 4
+
     var running by remember { mutableStateOf(false) }
     var finished by remember { mutableStateOf(false) }
-    var secondsLeft by remember { mutableIntStateOf(60) }
+    var secondsLeft by remember(totalDuration) { mutableIntStateOf(totalDuration) }
     var score by remember { mutableIntStateOf(0) }
     var hits by remember { mutableIntStateOf(0) }
     var blitzCombo by remember { mutableIntStateOf(0) }
@@ -590,17 +683,22 @@ private fun BlitzChallengeMode(
 
     fun nextQuestion(): BlitzQuestion {
         val target = cards.random().pattern
-        val ex = pickExample(target)
-        val distractors = pool
+        val ex = pickExampleForDifficulty(target, difficulty)
+        val rawDistractors = pool
             .filter { it.id != target.id }
-            .map { pickExample(it).en }
+            .map { pickExampleForDifficulty(it, difficulty).en }
             .filter { !it.equals(ex.en, ignoreCase = true) }
             .distinct()
-            .shuffled()
-            .take(3)
+        val distractors = if (difficulty == PracticeDifficulty.HARD) {
+            // Prefer similar-length sentences as harder distractors!
+            rawDistractors.sortedBy { abs(it.length - ex.en.length) }.take(6).shuffled().take(choiceCount - 1)
+        } else {
+            rawDistractors.shuffled().take(choiceCount - 1)
+        }
         return BlitzQuestion(
             pattern = target,
             promptKo = ex.ko.ifBlank { target.meaningKo },
+            hintTemplate = target.template,
             correctEn = ex.en,
             choices = (listOf(ex.en) + distractors).shuffled(),
         )
@@ -628,15 +726,19 @@ private fun BlitzChallengeMode(
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         when {
             !running && !finished -> {
                 OutlinedCard(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("⚡ 60초 스피드 챌린지", style = MaterialTheme.typography.titleLarge)
+                        Text("⚡ ${totalDuration}초 스피드 챌린지 (${difficulty.label})", style = MaterialTheme.typography.titleLarge)
                         Text(
-                            "한국어 문장을 보고 60초 안에 맞는 영어 표현을 최대한 빠르게 고르세요!\n연속 정답 시 콤보 보너스 점수가 붙습니다.",
+                            when (difficulty) {
+                                PracticeDifficulty.EASY -> "75초 · 3지선다 · 패턴 힌트 제공으로 가볍게 워밍업!"
+                                PracticeDifficulty.NORMAL -> "60초 · 4지선다 · 연속 정답 시 콤보 보너스!"
+                                PracticeDifficulty.HARD -> "45초 · 비슷한 길이의 까다로운 4지선다 · 점수 1.5배!"
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                         )
                         Text("🏆 현재 최고 기록: ${bestScore}점", style = MaterialTheme.typography.titleMedium)
@@ -645,14 +747,14 @@ private fun BlitzChallengeMode(
                             hits = 0
                             blitzCombo = 0
                             maxCombo = 0
-                            secondsLeft = 60
+                            secondsLeft = totalDuration
                             newRecord = false
                             flashMsg = null
                             locked = false
                             question = nextQuestion()
                             finished = false
                             running = true
-                        }) { Text("🚀 60초 도전 시작!") }
+                        }) { Text("🚀 ${totalDuration}초 도전 시작!") }
                     }
                 }
             }
@@ -673,7 +775,7 @@ private fun BlitzChallengeMode(
                             hits = 0
                             blitzCombo = 0
                             maxCombo = 0
-                            secondsLeft = 60
+                            secondsLeft = totalDuration
                             newRecord = false
                             flashMsg = null
                             locked = false
@@ -698,7 +800,7 @@ private fun BlitzChallengeMode(
                     )
                 }
                 LinearProgressIndicator(
-                    progress = { (secondsLeft / 60f).coerceIn(0f, 1f) },
+                    progress = { (secondsLeft.toFloat() / totalDuration).coerceIn(0f, 1f) },
                     modifier = Modifier.fillMaxWidth(),
                 )
                 flashMsg?.let { InfoCard(it) }
@@ -706,6 +808,9 @@ private fun BlitzChallengeMode(
                 val q = question
                 if (q != null) {
                     Text(q.promptKo, style = MaterialTheme.typography.headlineSmall)
+                    if (difficulty == PracticeDifficulty.EASY) {
+                        Text("💡 힌트: ${q.hintTemplate}", style = MaterialTheme.typography.bodySmall)
+                    }
                     q.choices.forEach { choice ->
                         OutlinedButton(
                             modifier = Modifier.fillMaxWidth(),
@@ -719,7 +824,8 @@ private fun BlitzChallengeMode(
                                         hits++
                                         blitzCombo++
                                         if (blitzCombo > maxCombo) maxCombo = blitzCombo
-                                        val pts = 10 + ((blitzCombo - 1).coerceAtMost(5) * 3)
+                                        val base = 10 + ((blitzCombo - 1).coerceAtMost(5) * 3)
+                                        val pts = if (difficulty == PracticeDifficulty.HARD) (base * 1.5f).roundToInt() else base
                                         score += pts
                                         flashMsg = "✅ 정답! +${pts}점"
                                         speak(q.correctEn)
@@ -747,11 +853,12 @@ private fun BlitzChallengeMode(
     }
 }
 
-/** Hands-free listening & shadowing loop for walking, commuting, or driving. */
+/** Hands-free listening & shadowing loop adapted by difficulty (pause timing & blind listening). */
 @Composable
 private fun AutoShadowingMode(
     db: AppDatabase,
     cards: List<DailyDeckManager.DailyCard>,
+    difficulty: PracticeDifficulty,
     speak: (String) -> Unit,
     onAwardXp: (Int, Boolean) -> Unit,
 ) {
@@ -759,23 +866,32 @@ private fun AutoShadowingMode(
     var index by remember { mutableIntStateOf(0) }
     var phase by remember { mutableStateOf("대기 중") }
     var repeatCount by remember { mutableIntStateOf(2) }
-    var revealEn by remember { mutableStateOf(false) }
+    var revealEn by remember(difficulty) { mutableStateOf(difficulty == PracticeDifficulty.EASY) }
 
     val current = cards[index % cards.size]
-    val example = remember(current.pattern.id) { pickExample(current.pattern) }
+    val example = remember(current.pattern.id, difficulty) { pickExampleForDifficulty(current.pattern, difficulty) }
+    val thinkDelayMs = when (difficulty) {
+        PracticeDifficulty.EASY -> 3_500L
+        PracticeDifficulty.NORMAL -> 2_500L
+        PracticeDifficulty.HARD -> 1_800L
+    }
 
-    LaunchedEffect(playing, index, repeatCount) {
+    LaunchedEffect(playing, index, repeatCount, difficulty) {
         if (!playing) {
             phase = "일시정지"
             return@LaunchedEffect
         }
-        revealEn = false
-        phase = "🤔 영어로 먼저 떠올려 보세요… (2.5초)"
-        delay(2_500L)
+        revealEn = difficulty == PracticeDifficulty.EASY
+        phase = "🤔 영어로 먼저 떠올려 보세요… (${"%.1f".format(thinkDelayMs / 1000f)}초)"
+        delay(thinkDelayMs)
 
-        revealEn = true
         repeat(repeatCount) { r ->
-            phase = "🔊 듣고 크게 따라 말하세요 (${r + 1}/${repeatCount})"
+            revealEn = difficulty != PracticeDifficulty.HARD || r == repeatCount - 1
+            phase = if (!revealEn) {
+                "👂 블라인드 리스닝 · 귀로 듣고 따라 말하세요 (${r + 1}/${repeatCount})"
+            } else {
+                "🔊 듣고 크게 따라 말하세요 (${r + 1}/${repeatCount})"
+            }
             speak(example.en)
             delay(3_200L)
         }
@@ -799,6 +915,8 @@ private fun AutoShadowingMode(
                     HorizontalDivider()
                     Text(example.en, style = MaterialTheme.typography.titleLarge)
                     Text(current.pattern.template, style = MaterialTheme.typography.titleMedium)
+                } else {
+                    Text("🔒 고급 블라인드 모드: 귀로 먼저 듣고 따라 해보세요!", style = MaterialTheme.typography.bodySmall)
                 }
             }
         }
@@ -811,7 +929,7 @@ private fun AutoShadowingMode(
                 Text(if (playing) "⏸ 일시정지" else "▶ 자동 쉐도잉 시작")
             }
             OutlinedButton(onClick = {
-                revealEn = false
+                revealEn = difficulty == PracticeDifficulty.EASY
                 index = (index + 1) % cards.size
             }) { Text("⏭ 다음") }
             OutlinedButton(onClick = { repeatCount = if (repeatCount == 2) 1 else 2 }) {
@@ -821,9 +939,24 @@ private fun AutoShadowingMode(
     }
 }
 
-private fun pickExample(pattern: Pattern): Example =
-    pattern.examples().randomOrNull()
-        ?: Example(pattern.originEn.ifBlank { pattern.template }, pattern.originKo.ifBlank { pattern.meaningKo })
+private fun pickExampleForDifficulty(pattern: Pattern, difficulty: PracticeDifficulty): Example {
+    val candidates = buildList {
+        addAll(pattern.examples())
+        if (pattern.originEn.isNotBlank()) {
+            val ko = pattern.originKo.ifBlank { pattern.meaningKo }
+            if (none { it.en.equals(pattern.originEn, ignoreCase = true) }) {
+                add(Example(pattern.originEn, ko))
+            }
+        }
+    }.ifEmpty {
+        listOf(Example(pattern.template, pattern.meaningKo))
+    }
+    return when (difficulty) {
+        PracticeDifficulty.EASY -> candidates.minByOrNull { tokenizeSentence(it.en).size } ?: candidates.first()
+        PracticeDifficulty.NORMAL -> candidates.random()
+        PracticeDifficulty.HARD -> candidates.maxByOrNull { tokenizeSentence(it.en).size } ?: candidates.last()
+    }
+}
 
 private fun tokenizeSentence(sentence: String): List<String> =
     sentence.trim()

@@ -69,6 +69,7 @@ import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import com.jacob.echolingo.capture.CaptureService
 import com.jacob.echolingo.data.AppDatabase
+import com.jacob.echolingo.data.DailyDeckManager
 import com.jacob.echolingo.data.Settings
 import com.jacob.echolingo.data.Source
 import com.jacob.echolingo.llm.LocalLlmEngine
@@ -80,6 +81,7 @@ import com.jacob.echolingo.speech.VoiceEnrollment
 import com.jacob.echolingo.update.AppUpdater
 import com.jacob.echolingo.update.PatchNotes
 import com.jacob.echolingo.work.PatternWorker
+import com.jacob.echolingo.work.StudyNotifications
 import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZoneId
@@ -122,6 +124,8 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
     var threshold by remember { mutableFloatStateOf(settings.speakerThreshold) }
     var minMicRms by remember { mutableFloatStateOf(settings.minMicRms) }
     var minRecScore by remember { mutableFloatStateOf(settings.minRecognitionScore) }
+    var micHighBoost by remember { mutableStateOf(settings.micHighBoost) }
+    var notificationsEnabled by remember { mutableStateOf(settings.notificationsEnabled) }
     var hasVoiceprint by remember { mutableStateOf(settings.voiceprint != null) }
     var message by remember { mutableStateOf<String?>(null) }
 
@@ -198,6 +202,24 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
             message = "마이크 권한이 필요합니다."
         }
         afterPermission = null
+    }
+    var afterNotifPermission by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val notifPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) {
+            afterNotifPermission?.invoke()
+        } else {
+            message = "상단 알림을 받으려면 알림 권한을 허용해 주세요."
+        }
+        afterNotifPermission = null
+    }
+    fun withNotifPermission(action: () -> Unit) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || granted(Manifest.permission.POST_NOTIFICATIONS)) {
+            action()
+        } else {
+            settings.notificationPermissionAsked = true
+            afterNotifPermission = action
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
     }
     fun withMic(action: () -> Unit) {
         val toRequest = buildList {
@@ -693,6 +715,49 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                     onValueChangeFinished = { settings.minRecognitionScore = minRecScore },
                     valueRange = 0.35f..0.85f,
                 )
+                ToggleRow(
+                    title = "강한 수음 부스트 (최대 8.5배 증폭)",
+                    subtitle = "폰을 책상에 두고 쓸 때 작은 목소리를 더 크게 보정 (기본 6배 자동 레벨링 + 85Hz 잡음 제거는 상시 적용)",
+                    checked = micHighBoost,
+                ) {
+                    micHighBoost = it
+                    settings.micHighBoost = it
+                }
+                HorizontalDivider()
+                Text("🔔 상단 알림 설정", style = MaterialTheme.typography.titleMedium)
+                ToggleRow(
+                    title = "상단 학습·패턴 알림 받기",
+                    subtitle = "새 패턴 정제 완료 알림 + 하루 1회 1분 퀴즈 미리보기 (수집 중 상단바에서 일시중지/지금 정제/중지 제어 가능)",
+                    checked = notificationsEnabled,
+                ) { on ->
+                    if (on) {
+                        withNotifPermission {
+                            notificationsEnabled = true
+                            settings.notificationsEnabled = true
+                        }
+                    } else {
+                        notificationsEnabled = false
+                        settings.notificationsEnabled = false
+                    }
+                }
+                OutlinedButton(onClick = {
+                    withNotifPermission {
+                        scope.launch {
+                            val sample = DailyDeckManager.loadOrCreateToday(db).randomOrNull()?.pattern
+                            val posted = StudyNotifications.notifyDailyQuiz(
+                                context = context,
+                                sample = sample,
+                                streakDays = settings.activeStreakDays(),
+                                ignoreEnabledFlag = true,
+                            )
+                            message = if (posted) {
+                                "상단 알림을 보냈어요! 알림창을 내려 확인해 보세요."
+                            } else {
+                                "알림 권한이 꺼져 있어 알림을 표시하지 못했습니다."
+                            }
+                        }
+                    }
+                }) { Text("🔔 상단 퀴즈 알림 테스트") }
                 HorizontalDivider()
                 ToggleRow("내 목소리만 남기기", "마이크 수집 시 내 목소리만 저장 (목소리 등록 필요)", meOnly) {
                     meOnly = it

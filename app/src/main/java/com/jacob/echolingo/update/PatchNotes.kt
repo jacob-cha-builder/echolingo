@@ -9,6 +9,18 @@ data class PatchNoteEntry(
 object PatchNotes {
     val HISTORY: List<PatchNoteEntry> = listOf(
         PatchNoteEntry(
+            version = "0.6.1",
+            title = "Whisper 수음 보정 · 3단계 난이도 · 상단 알림 강화",
+            items = listOf(
+                "음성 전처리 강화: 85Hz 저주파(에어컨·울림) 제거 + 피크 스파이크에 무관한 RMS 기반 자동 레벨링 + 소프트 리미터 적용 (수음 정확도 향상)",
+                "옵션 '강한 수음 부스트(최대 8.5배)' 토글 추가 (기본 OFF)",
+                "복습 탭 3단계 난이도(🌱 입문 · 🌿 중급 · 🔥 고급) 추가 — 이미 만든 문장만으로 블록 수·함정 단어·힌트·제한시간 자동 조절",
+                "수집 중 상단바 알림 고도화: 최근 수집 문장 실시간 표시 + [⏸ 일시중지/재개 · 🧩 지금 정제 · ■ 중지] 원탭 버튼 추가",
+                "새 패턴 도착 알림 & 하루 1회 상단바 1분 영어 퀴즈 미리보기 알림 + '상단 퀴즈 알림 테스트' 버튼 추가",
+                "v0.6.0 사용자는 이번 업데이트부터 ~1MB 미만 초경량 차분 패치(.elpatch)로 바로 업데이트!",
+            ),
+        ),
+        PatchNoteEntry(
             version = "0.6.0",
             title = "재미있는 4종 연습 모드 · 30분 자동 정제 · 초경량 패치",
             items = listOf(
