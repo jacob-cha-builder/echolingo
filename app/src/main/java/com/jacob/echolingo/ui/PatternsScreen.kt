@@ -12,12 +12,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -37,23 +39,84 @@ import kotlinx.coroutines.launch
 
 @Composable
 fun PatternsScreen(db: AppDatabase, coach: Coach, speak: (String) -> Unit) {
+    val scope = rememberCoroutineScope()
     val patterns by db.patterns().all().collectAsStateWithLifecycle(emptyList())
     var expanded by remember { mutableStateOf<Long?>(null) }
+    var batchPolishing by remember { mutableStateOf(false) }
+    var batchDone by remember { mutableIntStateOf(0) }
+    var batchTotal by remember { mutableIntStateOf(0) }
+    var batchMsg by remember { mutableStateOf<String?>(null) }
 
     LazyColumn(
         Modifier.padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         item {
-            Text(
-                "내 패턴 ${patterns.size}개 (자주 쓰는 순)",
-                style = MaterialTheme.typography.titleLarge,
-                modifier = Modifier.padding(top = 16.dp),
-            )
+            Row(
+                Modifier.fillMaxWidth().padding(top = 16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "내 패턴 ${patterns.size}개",
+                    style = MaterialTheme.typography.titleLarge,
+                )
+                if (patterns.isNotEmpty()) {
+                    OutlinedButton(
+                        enabled = !batchPolishing,
+                        onClick = {
+                            scope.launch {
+                                batchPolishing = true
+                                batchMsg = null
+                                val snapshot = patterns.take(20)
+                                batchTotal = snapshot.size
+                                batchDone = 0
+                                var updated = 0
+                                var removed = 0
+                                try {
+                                    for (p in snapshot) {
+                                        val polished = coach.repolishPattern(p)
+                                        if (polished != null) {
+                                            db.patterns().update(polished)
+                                            updated++
+                                        } else {
+                                            db.patterns().delete(p)
+                                            removed++
+                                        }
+                                        batchDone++
+                                    }
+                                    batchMsg = "미국식 영어 교정 완료: ${updated}개 다듬음 · ${removed}개 비문 정리"
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    batchMsg = "교정 오류: ${e.message ?: e.toString()}"
+                                } finally {
+                                    batchPolishing = false
+                                }
+                            }
+                        },
+                    ) {
+                        Text(if (batchPolishing) "교정 중 ($batchDone/$batchTotal)…" else "✨ 미국식 일괄 교정")
+                    }
+                }
+            }
+            if (batchPolishing && batchTotal > 0) {
+                Spacer(Modifier.size(6.dp))
+                LinearProgressIndicator(
+                    progress = { batchDone.toFloat() / batchTotal },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            batchMsg?.let {
+                Spacer(Modifier.size(6.dp))
+                InfoCard(it)
+            }
         }
         if (patterns.isEmpty()) item { InfoCard("아직 패턴이 없어요. 수집 탭에서 말소리를 모은 뒤 패턴화를 실행하세요.") }
         items(patterns, key = { it.id }) { p ->
-            PatternCard(p, expanded == p.id, db, coach, speak) { expanded = if (expanded == p.id) null else p.id }
+            PatternCard(p, expanded == p.id, db, coach, speak, disabled = batchPolishing) {
+                expanded = if (expanded == p.id) null else p.id
+            }
         }
         item { Spacer(Modifier.padding(8.dp)) }
     }
@@ -66,6 +129,7 @@ private fun PatternCard(
     db: AppDatabase,
     coach: Coach,
     speak: (String) -> Unit,
+    disabled: Boolean,
     onToggle: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -102,8 +166,35 @@ private fun PatternCard(
                     }
                 }
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedButton(enabled = !loading, onClick = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(enabled = !loading && !disabled, onClick = {
+                        scope.launch {
+                            loading = true
+                            error = null
+                            try {
+                                val polished = coach.repolishPattern(pattern)
+                                if (polished != null) {
+                                    db.patterns().update(polished)
+                                } else {
+                                    error = "원문이 너무 불명확해 교정하지 못했어요. 삭제를 추천합니다."
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                error = e.message ?: e.toString()
+                            }
+                            loading = false
+                        }
+                    }) {
+                        if (loading) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.size(6.dp))
+                            Text(busyStatus ?: "교정 중…")
+                        } else {
+                            Text("✨ 미국식 교정")
+                        }
+                    }
+                    OutlinedButton(enabled = !loading && !disabled, onClick = {
                         scope.launch {
                             loading = true
                             error = null
@@ -118,16 +209,8 @@ private fun PatternCard(
                             }
                             loading = false
                         }
-                    }) {
-                        if (loading) {
-                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                            Spacer(Modifier.size(6.dp))
-                            Text(busyStatus ?: "만드는 중…")
-                        } else {
-                            Text("예문 더 만들기")
-                        }
-                    }
-                    TextButton(onClick = { scope.launch { db.patterns().delete(pattern) } }) { Text("삭제") }
+                    }) { Text("예문 더") }
+                    TextButton(enabled = !loading && !disabled, onClick = { scope.launch { db.patterns().delete(pattern) } }) { Text("삭제") }
                 }
             }
         }

@@ -5,6 +5,17 @@ import com.jacob.echolingo.llm.LocalLlmModels
 import com.jacob.echolingo.speech.SttModel
 import java.time.LocalDate
 
+enum class DenoiserMode(val id: String, val label: String, val sizeHint: String, val description: String) {
+    OFF("off", "끄기", "", "기본 85Hz 잡음 제거 + RMS 자동 레벨링만 사용"),
+    GTCRN("gtcrn", "GTCRN (초경량)", "0.5MB", "매우 가볍고 빠른 AI 소음 제거"),
+    DPDFNET4("dpdfnet4", "DPDFNet4 (강력)", "11.2MB", "방 울림(잔향)·배경 소음 강력 제거 · 먼 수음에 추천"),
+    ;
+
+    companion object {
+        fun fromId(id: String?): DenoiserMode = entries.firstOrNull { it.id == id } ?: OFF
+    }
+}
+
 enum class PracticeDifficulty(val id: String, val label: String, val hint: String) {
     EASY("easy", "🌱 입문", "청크 블록·힌트 자동 표시·여유 시간"),
     NORMAL("normal", "🌿 중급", "단어 블록·함정 1개·표준 60초"),
@@ -73,10 +84,24 @@ class Settings(context: Context) {
         get() = prefs.getBoolean("mic_high_boost", false)
         set(v) = prefs.edit().putBoolean("mic_high_boost", v).apply()
 
-    // Opt-in software GTCRN neural speech denoiser (default OFF per audio guardrail).
-    var useAiDenoiser: Boolean
-        get() = prefs.getBoolean("use_ai_denoiser", false)
-        set(v) = prefs.edit().putBoolean("use_ai_denoiser", v).apply()
+    // Opt-in software neural speech denoiser (default OFF per audio guardrail).
+    var denoiserMode: DenoiserMode
+        get() {
+            val saved = prefs.getString("denoiser_mode", null)
+            if (saved != null) return DenoiserMode.fromId(saved)
+            return if (prefs.getBoolean("use_ai_denoiser", false)) DenoiserMode.GTCRN else DenoiserMode.OFF
+        }
+        set(v) {
+            prefs.edit()
+                .putString("denoiser_mode", v.id)
+                .putBoolean("use_ai_denoiser", v != DenoiserMode.OFF)
+                .apply()
+        }
+
+    // Opt-in Bluetooth earbuds / USB-C external mic priority routing (default OFF per audio guardrail).
+    var preferExternalMic: Boolean
+        get() = prefs.getBoolean("prefer_external_mic", false)
+        set(v) = prefs.edit().putBoolean("prefer_external_mic", v).apply()
 
     var practiceDifficulty: PracticeDifficulty
         get() = PracticeDifficulty.fromId(prefs.getString("practice_difficulty", null))

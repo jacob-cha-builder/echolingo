@@ -28,6 +28,7 @@ import com.jacob.echolingo.data.UtteranceFilter
 import com.jacob.echolingo.speech.Models
 import com.jacob.echolingo.speech.SAMPLE_RATE
 import com.jacob.echolingo.speech.SpeechEngine
+import com.jacob.echolingo.speech.acquirePreferredMicRoute
 import com.jacob.echolingo.speech.micRecord
 import com.jacob.echolingo.speech.playbackRecord
 import com.jacob.echolingo.speech.streamSpeechSegments
@@ -183,9 +184,11 @@ class CaptureService : LifecycleService() {
         _running.value = true
         _status.value = activeStatusText()
         micJob = lifecycleScope.launch(Dispatchers.IO) {
+            val route = acquirePreferredMicRoute(this@CaptureService, Settings(this@CaptureService).preferExternalMic)
+            _activeMicDevice.value = route.deviceLabel
             try {
                 streamSpeechSegments(
-                    record = micRecord(),
+                    record = micRecord(route.preferredInput),
                     engine = engine,
                     vadThreshold = 0.38f,
                     minSilenceDuration = 0.60f,
@@ -199,12 +202,16 @@ class CaptureService : LifecycleService() {
             } catch (e: Exception) {
                 _micActive.value = false
                 _micLevel.value = 0f
+                _micRms.value = 0f
                 micJob = null
                 _status.value = "마이크 오류: ${e.message ?: e.toString()}"
                 if (!_mediaActive.value) {
                     stoppedWithError = true
                     stopSelf()
                 }
+            } finally {
+                route.close()
+                _activeMicDevice.value = ""
             }
         }
     }
@@ -367,9 +374,10 @@ class CaptureService : LifecycleService() {
             }
 
             asrLock.withLock {
-                // Optional software GTCRN neural speech denoiser (runs AFTER raw MIC capture, never affects AGC).
-                val speechSamples = if (!fromMedia && settings.useAiDenoiser && Models.gtcrnReady(this)) {
-                    engine.denoise(samples)
+                // Optional software neural speech denoiser (GTCRN / DPDFNet4 — runs AFTER raw MIC capture, never affects AGC).
+                val denoiserMode = settings.denoiserMode
+                val speechSamples = if (!fromMedia && denoiserMode != com.jacob.echolingo.data.DenoiserMode.OFF && Models.denoiserReady(this, denoiserMode)) {
+                    engine.denoise(samples, denoiserMode)
                 } else {
                     samples
                 }
@@ -699,6 +707,7 @@ class CaptureService : LifecycleService() {
         private val _debugInfo = MutableStateFlow("")
         private val _micLevel = MutableStateFlow(0f)
         private val _micRms = MutableStateFlow(0f)
+        private val _activeMicDevice = MutableStateFlow("")
         private val _mediaLevel = MutableStateFlow(0f)
 
         val running: StateFlow<Boolean> = _running
@@ -708,6 +717,7 @@ class CaptureService : LifecycleService() {
         val debugInfo: StateFlow<String> = _debugInfo
         val micLevel: StateFlow<Float> = _micLevel
         val micRms: StateFlow<Float> = _micRms
+        val activeMicDevice: StateFlow<String> = _activeMicDevice
         val mediaLevel: StateFlow<Float> = _mediaLevel
 
         /** Temporarily pauses background mic capture while the learner speaks in Review/Talk screens. */

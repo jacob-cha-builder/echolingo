@@ -9,6 +9,18 @@ data class PatchNoteEntry(
 object PatchNotes {
     val HISTORY: List<PatchNoteEntry> = listOf(
         PatchNoteEntry(
+            version = "0.7.0",
+            title = "3단계 한국어 복원·미국 실생활 영어 엔진 · Qwen3 4B 추천 · 블루투스·DPDFNet4",
+            items = listOf(
+                "🇺🇸 3단계 영어 품질 파이프라인 전면 개편: ① 깨진 한국어 STT 복원/비문 차단 → ② 미국 실생활 구어체·단일 빈칸(___) 패턴 추출 → ③ 미국 원어민 에디터 문법·콩글리시 검수 + 코드 검증",
+                "🧠 추천 로컬 LLM을 'Qwen3 4B (2.5GB)'로 승격 (Gemma 4 E2B와 같은 용량에 순수 텍스트 4B로 한국어 복원·영어 문법 대폭 향상)",
+                "✨ 패턴 탭에 '미국식 일괄 교정' 및 카드별 '미국식 교정' 버튼 추가 (이미 만들어진 어색한 패턴 재정비)",
+                "🎧 블루투스 이어폰(버즈/에어팟)·USB-C 외장 마이크 우선 수음 지원 + 활성 입력 기기 실시간 표시",
+                "✨ AI 노이즈·울림 제거 업그레이드: 끄기 / GTCRN(0.5MB) / DPDFNet4(11.2MB, 방 울림·잔향 강력 제거)",
+                "🎙 Gemma 4 오디오 직결 발음 코칭 + ✏️ 상단 알림창 '바로 답하기'(RemoteInput) 즉시 채점/XP 적립",
+            ),
+        ),
+        PatchNoteEntry(
             version = "0.6.2",
             title = "Qwen3-ASR · AI 노이즈 제거(GTCRN) · 모델 저장공간 관리",
             items = listOf(

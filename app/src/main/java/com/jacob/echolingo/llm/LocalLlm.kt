@@ -48,32 +48,13 @@ data class LlmDownloadUiState(
 )
 
 object LocalLlmModels {
-    const val DEFAULT_ID = "gemma4_e2b"
+    const val DEFAULT_ID = "qwen3_4b"
 
     val PRESETS: List<LocalLlmPreset> = listOf(
         LocalLlmPreset(
-            id = "gemma4_e2b",
-            displayName = "Gemma 4 E2B (추천)",
-            description = "구글 최신 온디바이스 모델 · GPU/CPU 지원",
-            repo = "litert-community/gemma-4-E2B-it-litert-lm",
-            fileName = "gemma-4-E2B-it.litertlm",
-            sizeHint = "약 2.6GB",
-            minBytes = 500_000_000L,
-        ),
-        LocalLlmPreset(
-            id = "qwen3_1_7b",
-            displayName = "Qwen3 1.7B (가벼움)",
-            description = "가볍고 한국어/JSON 처리 우수 · 저용량",
-            repo = "litert-community/Qwen3-1.7B",
-            fileName = "Qwen3_1.7B.litertlm",
-            sizeHint = "약 1.2GB",
-            minBytes = 300_000_000L,
-            isQwen3 = true,
-        ),
-        LocalLlmPreset(
             id = "qwen3_4b",
-            displayName = "Qwen3 4B (고품질)",
-            description = "한국어 뉘앙스·영어 패턴 품질 우수 (RAM 8GB+)",
+            displayName = "Qwen3 4B (추천 · 한국어/미국식 영어 최상)",
+            description = "Gemma 4 E2B와 비슷한 용량(2.5GB)에 텍스트 4B 풀성능 · 한국어 복원·자연스러운 영어 문법 최강 (RAM 8GB+)",
             repo = "litert-community/Qwen3-4B",
             fileName = "qwen3_4b_mixed_int4.litertlm",
             sizeHint = "약 2.5GB",
@@ -82,12 +63,31 @@ object LocalLlmModels {
         ),
         LocalLlmPreset(
             id = "gemma4_e4b",
-            displayName = "Gemma 4 E4B (최고품질)",
-            description = "고성능 온디바이스 모델 (RAM 12GB+ 권장)",
+            displayName = "Gemma 4 E4B (최고품질 · 발음 코칭 지원)",
+            description = "구글 고성능 멀티모달 모델 · 영어 품질 우수 + 오디오 직접 발음 코칭 지원 (RAM 12GB+ 권장)",
             repo = "litert-community/gemma-4-E4B-it-litert-lm",
             fileName = "gemma-4-E4B-it.litertlm",
             sizeHint = "약 3.7GB",
             minBytes = 1_000_000_000L,
+        ),
+        LocalLlmPreset(
+            id = "gemma4_e2b",
+            displayName = "Gemma 4 E2B (경량 · 발음 코칭 지원)",
+            description = "오디오 직접 발음 코칭 지원 · 단, 순수 텍스트 품질은 Qwen3 4B / Gemma 4 E4B가 더 높습니다",
+            repo = "litert-community/gemma-4-E2B-it-litert-lm",
+            fileName = "gemma-4-E2B-it.litertlm",
+            sizeHint = "약 2.6GB",
+            minBytes = 500_000_000L,
+        ),
+        LocalLlmPreset(
+            id = "qwen3_1_7b",
+            displayName = "Qwen3 1.7B (초경량 · 저사양용)",
+            description = "가장 가볍고 빠름 (1.2GB) · RAM 6GB 기기용",
+            repo = "litert-community/Qwen3-1.7B",
+            fileName = "Qwen3_1.7B.litertlm",
+            sizeHint = "약 1.2GB",
+            minBytes = 300_000_000L,
+            isQwen3 = true,
         ),
     )
 
@@ -193,6 +193,7 @@ object LocalLlmEngine {
     private var cachedEngine: Engine? = null
     private var cachedPath: String? = null
     private var cachedRequestedGpu: Boolean = false
+    private var cachedAudioEnabled: Boolean = false
     private var activeGpu: Boolean = false
     @Volatile
     private var gpuFailedThisSession: Boolean = false
@@ -225,11 +226,11 @@ object LocalLlmEngine {
         lock.withLock {
             pendingUnload = false
             try {
-                val needLoad = cachedEngine == null || cachedPath != modelFile.absolutePath
+                val needLoad = cachedEngine == null || cachedPath != modelFile.absolutePath || cachedAudioEnabled
                 if (needLoad) {
                     _busyStatus.value = "${preset.displayName} 모델 불러오는 중…"
                 }
-                val engine = getOrInitEngine(appContext, modelFile.absolutePath, preferGpu)
+                val engine = getOrInitEngine(appContext, modelFile.absolutePath, preferGpu, needAudio = false)
                 _busyStatus.value = "로컬 AI 생성 중…"
                 val fullSystem = if (json) {
                     "$system\nIMPORTANT: Output valid raw JSON only. No markdown fences or extra text."
@@ -271,7 +272,79 @@ object LocalLlmEngine {
         }
     }
 
-    private fun getOrInitEngine(appContext: Context, path: String, preferGpu: Boolean): Engine {
+    /**
+     * Multimodal audio coaching using Gemma 4's built-in audio encoder (Content.AudioBytes).
+     * Audio stays strictly in memory and is never persisted to disk.
+     */
+    suspend fun completeWithAudio(
+        context: Context,
+        modelId: String,
+        preferGpu: Boolean,
+        system: String,
+        user: String,
+        wavBytes: ByteArray,
+        maxOutputTokens: Int = 320,
+    ): String = withContext(Dispatchers.IO) {
+        val appContext = context.applicationContext
+        val preset = LocalLlmModels.presetById(modelId)
+        require(!preset.isQwen3) {
+            "직접 오디오 발음 코칭은 Gemma 4 모델(E2B 또는 E4B)을 선택·설치해야 사용할 수 있어요."
+        }
+        val modelFile = LocalLlmModels.fileFor(appContext, preset.id)
+        require(modelFile.length() >= preset.minBytes) {
+            "로컬 모델(${preset.displayName})을 수집 탭에서 먼저 다운로드하세요."
+        }
+
+        idleJob?.cancel()
+        lock.withLock {
+            pendingUnload = false
+            try {
+                val needLoad = cachedEngine == null || cachedPath != modelFile.absolutePath || !cachedAudioEnabled
+                if (needLoad) {
+                    _busyStatus.value = "${preset.displayName} 오디오 엔진 불러오는 중…"
+                }
+                val engine = getOrInitEngine(appContext, modelFile.absolutePath, preferGpu, needAudio = true)
+                _busyStatus.value = "Gemma 4가 내 영어 발음을 직접 분석 중…"
+                val conversationConfig = ConversationConfig(
+                    systemInstruction = Contents.of(system),
+                    samplerConfig = SamplerConfig(
+                        topK = 20,
+                        topP = 0.9,
+                        temperature = 0.4,
+                    ),
+                    maxOutputToken = maxOutputTokens,
+                )
+                engine.createConversation(conversationConfig).use { conversation ->
+                    val reply = conversation.sendMessage(
+                        Contents.of(
+                            Content.AudioBytes(wavBytes),
+                            Content.Text(user),
+                        ),
+                    )
+                    val rawText = reply.contents.contents
+                        .filterIsInstance<Content.Text>()
+                        .joinToString("") { it.text }
+                        .ifBlank { reply.toString() }
+                    val cleaned = rawText
+                        .replace(THINK_BLOCK_REGEX, "")
+                        .replace(UNCLOSED_THINK_REGEX, "")
+                        .trim()
+                    check(cleaned.isNotBlank()) { "로컬 모델 응답이 비어 있어요" }
+                    cleaned
+                }
+            } finally {
+                _busyStatus.value = null
+                if (pendingUnload) {
+                    pendingUnload = false
+                    closeLocked()
+                } else {
+                    scheduleIdleUnload()
+                }
+            }
+        }
+    }
+
+    private fun getOrInitEngine(appContext: Context, path: String, preferGpu: Boolean, needAudio: Boolean): Engine {
         val settings = Settings(appContext)
         if (settings.gpuInitInProgress) {
             settings.gpuInitInProgress = false
@@ -281,13 +354,19 @@ object LocalLlmEngine {
         val effectiveWantGpu = preferGpu && !gpuFailedThisSession && !settings.gpuDisabledByCrash
 
         val current = cachedEngine
-        if (current != null && cachedPath == path && cachedRequestedGpu == effectiveWantGpu && current.isInitialized()) {
+        if (current != null &&
+            cachedPath == path &&
+            cachedRequestedGpu == effectiveWantGpu &&
+            cachedAudioEnabled == needAudio &&
+            current.isInitialized()
+        ) {
             return current
         }
         closeLocked()
         ensureEnoughMemory(appContext)
 
         val cacheDir = File(appContext.cacheDir, "litert_lm").apply { mkdirs() }.absolutePath
+        val audioBackend = if (needAudio) Backend.CPU() else null
 
         if (effectiveWantGpu) {
             var gpuEngine: Engine? = null
@@ -296,6 +375,7 @@ object LocalLlmEngine {
                 val cfg = EngineConfig(
                     modelPath = path,
                     backend = Backend.GPU(),
+                    audioBackend = audioBackend,
                     maxNumTokens = MAX_NUM_TOKENS,
                     cacheDir = cacheDir,
                 )
@@ -313,6 +393,7 @@ object LocalLlmEngine {
                 cachedEngine = gpuEngine
                 cachedPath = path
                 cachedRequestedGpu = true
+                cachedAudioEnabled = needAudio
                 activeGpu = true
                 return gpuEngine
             }
@@ -321,6 +402,7 @@ object LocalLlmEngine {
         val cpuCfg = EngineConfig(
             modelPath = path,
             backend = Backend.CPU(),
+            audioBackend = audioBackend,
             maxNumTokens = MAX_NUM_TOKENS,
             cacheDir = cacheDir,
         )
@@ -334,6 +416,7 @@ object LocalLlmEngine {
         cachedEngine = cpuEngine
         cachedPath = path
         cachedRequestedGpu = false
+        cachedAudioEnabled = needAudio
         activeGpu = false
         return cpuEngine
     }
@@ -383,6 +466,7 @@ object LocalLlmEngine {
         cachedEngine = null
         cachedPath = null
         cachedRequestedGpu = false
+        cachedAudioEnabled = false
         activeGpu = false
     }
 }

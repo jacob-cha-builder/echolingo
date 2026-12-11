@@ -209,7 +209,7 @@ class PatternWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         const val KEY_ERROR = "error"
         const val NOW_WORK = "patterns-now"
         private const val KEY_FORCE = "force"
-        private const val MAX_CLUSTERS_PER_RUN = 10
+        private const val MAX_CLUSTERS_PER_RUN = 6
         private const val TARGET_DAILY_TOPICS = 2
         private const val MAX_RUN_MS = 4 * 60_000L
         private const val MIN_BATCH = 3

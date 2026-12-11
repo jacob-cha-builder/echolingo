@@ -1,6 +1,7 @@
 package com.jacob.echolingo.speech
 
 import android.content.Context
+import com.jacob.echolingo.data.DenoiserMode
 import com.jacob.echolingo.data.Settings
 import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.OfflineModelConfig
@@ -10,6 +11,7 @@ import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
 import com.k2fsa.sherpa.onnx.OfflineSpeechDenoiser
 import com.k2fsa.sherpa.onnx.OfflineSpeechDenoiserConfig
+import com.k2fsa.sherpa.onnx.OfflineSpeechDenoiserDpdfNetModelConfig
 import com.k2fsa.sherpa.onnx.OfflineSpeechDenoiserGtcrnModelConfig
 import com.k2fsa.sherpa.onnx.OfflineSpeechDenoiserModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTransducerModelConfig
@@ -37,6 +39,7 @@ class SpeechEngine private constructor(private val context: Context) {
     private var loadedSttModel: SttModel? = null
     private var speakerRef: SpeakerEmbeddingExtractor? = null
     private var denoiserRef: OfflineSpeechDenoiser? = null
+    private var loadedDenoiserMode: DenoiserMode? = null
     @Volatile
     private var closed = false
 
@@ -188,20 +191,41 @@ class SpeechEngine private constructor(private val context: Context) {
     }
 
     @Synchronized
-    fun denoise(samples: FloatArray): FloatArray {
-        if (closed || samples.isEmpty() || !Models.gtcrnReady(context)) return samples
+    fun denoise(samples: FloatArray, mode: DenoiserMode): FloatArray {
+        if (closed || samples.isEmpty() || mode == DenoiserMode.OFF || !Models.denoiserReady(context, mode)) {
+            return samples
+        }
         return runCatching {
-            val dn = denoiserRef ?: OfflineSpeechDenoiser(
-                assetManager = null,
-                config = OfflineSpeechDenoiserConfig(
-                    model = OfflineSpeechDenoiserModelConfig(
+            if (denoiserRef != null && loadedDenoiserMode != mode) {
+                runCatching { denoiserRef?.release() }
+                denoiserRef = null
+                loadedDenoiserMode = null
+            }
+            val dn = denoiserRef ?: run {
+                val modelCfg = when (mode) {
+                    DenoiserMode.GTCRN -> OfflineSpeechDenoiserModelConfig(
                         gtcrn = OfflineSpeechDenoiserGtcrnModelConfig(
                             model = Models.path(context, Models.GTCRN),
                         ),
                         numThreads = 2,
-                    ),
-                ),
-            ).also { denoiserRef = it }
+                    )
+                    DenoiserMode.DPDFNET4 -> OfflineSpeechDenoiserModelConfig(
+                        dpdfnet = OfflineSpeechDenoiserDpdfNetModelConfig(
+                            model = Models.path(context, Models.DPDFNET4),
+                            attenuationLimitDb = 100f,
+                        ),
+                        numThreads = 2,
+                    )
+                    DenoiserMode.OFF -> return samples
+                }
+                OfflineSpeechDenoiser(
+                    assetManager = null,
+                    config = OfflineSpeechDenoiserConfig(model = modelCfg),
+                ).also {
+                    denoiserRef = it
+                    loadedDenoiserMode = mode
+                }
+            }
             val out = dn.run(samples, SAMPLE_RATE).samples
             if (out.isNotEmpty()) out else samples
         }.getOrDefault(samples)
@@ -218,6 +242,7 @@ class SpeechEngine private constructor(private val context: Context) {
         speakerRef = null
         runCatching { denoiserRef?.release() }
         denoiserRef = null
+        loadedDenoiserMode = null
     }
 
     companion object {

@@ -70,6 +70,7 @@ import androidx.work.WorkManager
 import com.jacob.echolingo.capture.CaptureService
 import com.jacob.echolingo.data.AppDatabase
 import com.jacob.echolingo.data.DailyDeckManager
+import com.jacob.echolingo.data.DenoiserMode
 import com.jacob.echolingo.data.Settings
 import com.jacob.echolingo.data.Source
 import com.jacob.echolingo.llm.LocalLlmEngine
@@ -101,11 +102,12 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
     val debugInfo by CaptureService.debugInfo.collectAsStateWithLifecycle()
     val micLevel by CaptureService.micLevel.collectAsStateWithLifecycle()
     val micRms by CaptureService.micRms.collectAsStateWithLifecycle()
+    val activeMicDevice by CaptureService.activeMicDevice.collectAsStateWithLifecycle()
     val mediaLevel by CaptureService.mediaLevel.collectAsStateWithLifecycle()
     val sttDownload by Models.downloadState.collectAsStateWithLifecycle()
     val installedStt by Models.installedModels.collectAsStateWithLifecycle()
     val sttSizes by Models.installedSizes.collectAsStateWithLifecycle()
-    val gtcrnInstalled by Models.gtcrnInstalled.collectAsStateWithLifecycle()
+    val denoiserSizes by Models.denoiserSizes.collectAsStateWithLifecycle()
     val llmDownload by LocalLlmModels.downloadState.collectAsStateWithLifecycle()
     val installedLlm by LocalLlmModels.installedIds.collectAsStateWithLifecycle()
     val llmSizes by LocalLlmModels.installedSizes.collectAsStateWithLifecycle()
@@ -128,7 +130,8 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
     var minMicRms by remember { mutableFloatStateOf(settings.minMicRms) }
     var minRecScore by remember { mutableFloatStateOf(settings.minRecognitionScore) }
     var micHighBoost by remember { mutableStateOf(settings.micHighBoost) }
-    var useAiDenoiser by remember { mutableStateOf(settings.useAiDenoiser) }
+    var denoiserMode by remember { mutableStateOf(settings.denoiserMode) }
+    var preferExternalMic by remember { mutableStateOf(settings.preferExternalMic) }
     var notificationsEnabled by remember { mutableStateOf(settings.notificationsEnabled) }
     var hasVoiceprint by remember { mutableStateOf(settings.voiceprint != null) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -215,6 +218,23 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
             message = "상단 알림을 받으려면 알림 권한을 허용해 주세요."
         }
         afterNotifPermission = null
+    }
+    var afterBtPermission by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val btPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) {
+            afterBtPermission?.invoke()
+        } else {
+            message = "블루투스 이어폰 마이크를 쓰려면 '근처 기기' 권한을 허용해 주세요."
+        }
+        afterBtPermission = null
+    }
+    fun withBluetoothPermission(action: () -> Unit) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || granted(Manifest.permission.BLUETOOTH_CONNECT)) {
+            action()
+        } else {
+            afterBtPermission = action
+            btPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+        }
     }
     fun withNotifPermission(action: () -> Unit) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || granted(Manifest.permission.POST_NOTIFICATIONS)) {
@@ -370,8 +390,9 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                             }
                             if (micActive) {
                                 LinearProgressIndicator(progress = { micLevel }, modifier = Modifier.fillMaxWidth())
+                                val devTag = if (activeMicDevice.isNotBlank()) " · 입력: $activeMicDevice" else ""
                                 Text(
-                                    "실시간 음량 ${"%.3f".format(micRms)} (차단 기준 ${"%.3f".format(minMicRms)})",
+                                    "실시간 음량 ${"%.3f".format(micRms)} (차단 기준 ${"%.3f".format(minMicRms)})$devTag",
                                     style = MaterialTheme.typography.labelSmall,
                                 )
                             }
@@ -696,42 +717,53 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                         }
                     }
                 }
-                ToggleRow(
-                    title = "✨ AI 노이즈·울림 제거 (GTCRN · 0.5MB)",
-                    subtitle = if (gtcrnInstalled) {
-                        "설치됨 · 수음된 말소리에서 주변 소음·방 울림을 AI로 제거 후 인식 (마이크 볼륨 영향 없음)"
-                    } else {
-                        "켜면 0.5MB AI 노이즈 제거 모델을 자동 내려받아 수음 정확도를 보강합니다"
-                    },
-                    checked = useAiDenoiser,
-                    enabled = !sttDownload.inProgress,
-                ) { on ->
-                    if (on) {
-                        if (Models.gtcrnReady(context)) {
-                            useAiDenoiser = true
-                            settings.useAiDenoiser = true
-                        } else {
-                            message = "AI 노이즈 제거 모델(0.5MB)을 내려받는 중…"
-                            Models.downloadGtcrn(context) {
-                                useAiDenoiser = true
-                                settings.useAiDenoiser = true
-                                message = "✨ AI 노이즈 제거(GTCRN)가 활성화되었어요!"
-                            }
-                        }
-                    } else {
-                        useAiDenoiser = false
-                        settings.useAiDenoiser = false
+                HorizontalDivider()
+                Text("✨ AI 노이즈·울림 제거 (소프트웨어 후처리)", style = MaterialTheme.typography.titleSmall)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    DenoiserMode.entries.forEach { dm ->
+                        val installed = dm == DenoiserMode.OFF || dm in denoiserSizes
+                        FilterChip(
+                            selected = denoiserMode == dm,
+                            enabled = !sttDownload.inProgress,
+                            onClick = {
+                                if (dm == DenoiserMode.OFF || Models.denoiserReady(context, dm)) {
+                                    denoiserMode = dm
+                                    settings.denoiserMode = dm
+                                } else {
+                                    message = "${dm.label}(${dm.sizeHint}) 모델을 내려받는 중…"
+                                    Models.downloadDenoiser(context, dm) {
+                                        denoiserMode = dm
+                                        settings.denoiserMode = dm
+                                        message = "✨ ${dm.label} AI 노이즈·울림 제거가 활성화되었어요!"
+                                    }
+                                }
+                            },
+                            label = {
+                                Text(
+                                    when {
+                                        dm == DenoiserMode.OFF -> dm.label
+                                        installed -> "✓ ${dm.label}"
+                                        else -> "${dm.label} ${dm.sizeHint}"
+                                    },
+                                )
+                            },
+                        )
                     }
                 }
+                Text(denoiserMode.description, style = MaterialTheme.typography.bodySmall)
             }
         }
 
         // 5.5. Unified Model Storage & Deletion Manager
         item {
-            val totalBytes = sttSizes.values.sum() + llmSizes.values.sum() + if (gtcrnInstalled) 535_638L else 0L
+            val totalBytes = sttSizes.values.sum() + llmSizes.values.sum() + denoiserSizes.values.sum()
             val unusedStt = sttSizes.keys.filter { it != sttModel }
             val unusedLlm = llmSizes.keys.filter { it != localLlmId }
-            val hasUnused = unusedStt.isNotEmpty() || unusedLlm.isNotEmpty()
+            val unusedDenoisers = denoiserSizes.keys.filter { it != denoiserMode }
+            val hasUnused = unusedStt.isNotEmpty() || unusedLlm.isNotEmpty() || unusedDenoisers.isNotEmpty()
 
             HorizontalDivider()
             OutlinedCard(Modifier.fillMaxWidth()) {
@@ -748,7 +780,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                             color = MaterialTheme.colorScheme.primary,
                         )
                     }
-                    if (sttSizes.isEmpty() && llmSizes.isEmpty() && !gtcrnInstalled) {
+                    if (sttSizes.isEmpty() && llmSizes.isEmpty() && denoiserSizes.isEmpty()) {
                         Text("설치된 AI 모델이 없습니다.", style = MaterialTheme.typography.bodySmall)
                     } else {
                         if (hasUnused) {
@@ -758,6 +790,9 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                     var freed = 0L
                                     for (m in unusedStt) {
                                         freed += Models.deleteAsrFiles(context, m)
+                                    }
+                                    for (dm in unusedDenoisers) {
+                                        freed += Models.deleteDenoiser(context, dm)
                                     }
                                     for (id in unusedLlm) {
                                         val sz = llmSizes[id] ?: 0L
@@ -793,22 +828,25 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                             }
                         }
 
-                        if (gtcrnInstalled) {
+                        denoiserSizes.entries.forEach { (dm, bytes) ->
+                            val isCurrent = dm == denoiserMode
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
                                     Text(
-                                        "✨ AI 노이즈 제거 (GTCRN)" + if (useAiDenoiser) " (켜짐)" else "",
+                                        "✨ AI 노이즈 제거: ${dm.label}" + if (isCurrent) " (켜짐)" else "",
                                         style = MaterialTheme.typography.bodyMedium,
                                     )
-                                    Text("0.5 MB", style = MaterialTheme.typography.labelSmall)
+                                    Text(formatBytesMb(bytes), style = MaterialTheme.typography.labelSmall)
                                 }
                                 TextButton(
-                                    enabled = !running,
+                                    enabled = !(running && isCurrent),
                                     onClick = {
-                                        useAiDenoiser = false
-                                        settings.useAiDenoiser = false
-                                        Models.deleteGtcrn(context)
-                                        message = "GTCRN 노이즈 제거 모델을 삭제했어요."
+                                        if (isCurrent) {
+                                            denoiserMode = DenoiserMode.OFF
+                                            settings.denoiserMode = DenoiserMode.OFF
+                                        }
+                                        val freed = Models.deleteDenoiser(context, dm)
+                                        message = "${dm.label} 삭제 완료 (${formatBytesMb(freed)} 확보)"
                                     },
                                 ) { Text("삭제") }
                             }
@@ -868,6 +906,29 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                     onValueChangeFinished = { settings.minRecognitionScore = minRecScore },
                     valueRange = 0.35f..0.85f,
                 )
+                ToggleRow(
+                    title = "🎧 블루투스 이어폰·외장 마이크 우선 수음",
+                    subtitle = "버즈·에어팟·USB-C 마이크 연결 시 입에 가까운 외장 마이크로 우선 수집 (다음 수집 시작 시 반영)",
+                    checked = preferExternalMic,
+                ) { on ->
+                    if (on) {
+                        withBluetoothPermission {
+                            preferExternalMic = true
+                            settings.preferExternalMic = true
+                            if (micActive) {
+                                CaptureService.startMic(context)
+                                message = "블루투스/외장 마이크 경로로 재연결했습니다."
+                            }
+                        }
+                    } else {
+                        preferExternalMic = false
+                        settings.preferExternalMic = false
+                        if (micActive) {
+                            CaptureService.startMic(context)
+                            message = "내장 마이크 경로로 전환했습니다."
+                        }
+                    }
+                }
                 ToggleRow(
                     title = "강한 수음 부스트 (최대 8.5배 증폭)",
                     subtitle = "폰을 책상에 두고 쓸 때 작은 목소리를 더 크게 보정 (기본 6배 자동 레벨링 + 85Hz 잡음 제거는 상시 적용)",

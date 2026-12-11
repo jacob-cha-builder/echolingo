@@ -1,5 +1,9 @@
 package com.jacob.echolingo.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -30,6 +34,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,7 +42,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.jacob.echolingo.data.AppDatabase
 import com.jacob.echolingo.data.DailyDeckManager
@@ -49,6 +56,7 @@ import com.jacob.echolingo.data.UtteranceFilter
 import com.jacob.echolingo.data.examples
 import com.jacob.echolingo.llm.Coach
 import com.jacob.echolingo.llm.LocalLlmEngine
+import com.jacob.echolingo.speech.recordShortWavInMemory
 import com.jacob.echolingo.study.Grade
 import com.jacob.echolingo.study.review
 import kotlinx.coroutines.CancellationException
@@ -355,6 +363,7 @@ private fun ReviewCard(
     grading: Boolean,
     onGrade: (Grade) -> Unit,
 ) {
+    val context = LocalContext.current
     val pattern = card.pattern
     val scope = rememberCoroutineScope()
     val busyStatus by LocalLlmEngine.busyStatus.collectAsStateWithLifecycle()
@@ -365,6 +374,47 @@ private fun ReviewCard(
     var quickCheck by remember { mutableStateOf<UtteranceFilter.QuickCheckResult?>(null) }
     var feedback by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
+    var recordingPron by remember { mutableStateOf(false) }
+    var stopPronRequested by remember { mutableStateOf(false) }
+    var pronLevel by remember { mutableFloatStateOf(0f) }
+
+    fun startPronunciationCoaching() {
+        if (recordingPron || loading) return
+        stopPronRequested = false
+        recordingPron = true
+        feedback = null
+        scope.launch {
+            try {
+                val wavBytes = recordShortWavInMemory(
+                    context = context,
+                    maxSeconds = 6,
+                    shouldStop = { stopPronRequested },
+                    onLevel = { pronLevel = it },
+                )
+                recordingPron = false
+                revealed = true
+                loading = true
+                feedback = coach.pronunciationFeedback(pattern, example.en, wavBytes)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                recordingPron = false
+                feedback = "발음 분석 안내: ${e.message ?: e.toString()}"
+            } finally {
+                recordingPron = false
+                loading = false
+                pronLevel = 0f
+            }
+        }
+    }
+
+    val micPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            startPronunciationCoaching()
+        } else {
+            feedback = "발음 정밀 코칭을 위해 마이크 권한이 필요합니다."
+        }
+    }
 
     val listen = rememberSpeechInput { spoken ->
         answer = spoken
@@ -404,29 +454,53 @@ private fun ReviewCard(
             Text(pattern.meaningKo, style = MaterialTheme.typography.bodyMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedButton(onClick = { speak(example.en) }) { Text("▶ 듣고 따라하기") }
-                val spoken = answer
-                if (spoken != null) {
-                    OutlinedButton(enabled = !loading, onClick = {
-                        scope.launch {
-                            loading = true
-                            feedback = try {
-                                coach.feedback(pattern, example.ko, example.en, spoken)
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: Exception) {
-                                "오류: ${e.message ?: e.toString()}"
-                            }
-                            loading = false
+                if (recordingPron) {
+                    Button(
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                        onClick = { stopPronRequested = true },
+                    ) { Text("■ 녹음 완료·분석") }
+                } else {
+                    OutlinedButton(
+                        enabled = !loading,
+                        onClick = {
+                            val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                                PackageManager.PERMISSION_GRANTED
+                            if (hasMic) startPronunciationCoaching() else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        },
+                    ) { Text("🎙 Gemma 4 발음 코칭") }
+                }
+            }
+            if (recordingPron) {
+                Text("🎙 영어로 또박또박 읽어보세요 (최대 6초 · 완료 버튼으로 즉시 분석)", style = MaterialTheme.typography.bodySmall)
+                LinearProgressIndicator(progress = { pronLevel }, modifier = Modifier.fillMaxWidth())
+            }
+            val spoken = answer
+            if (spoken != null && !recordingPron) {
+                OutlinedButton(enabled = !loading, onClick = {
+                    scope.launch {
+                        loading = true
+                        feedback = try {
+                            coach.feedback(pattern, example.ko, example.en, spoken)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            "오류: ${e.message ?: e.toString()}"
                         }
-                    }) {
-                        if (loading) {
-                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                            Spacer(Modifier.size(6.dp))
-                            Text(busyStatus ?: "AI 분석 중…")
-                        } else {
-                            Text("AI 상세 피드백")
-                        }
+                        loading = false
                     }
+                }) {
+                    if (loading) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.size(6.dp))
+                        Text(busyStatus ?: "AI 분석 중…")
+                    } else {
+                        Text("AI 텍스트 피드백")
+                    }
+                }
+            } else if (loading) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Text(busyStatus ?: "Gemma 4 발음 분석 중…", style = MaterialTheme.typography.bodySmall)
                 }
             }
             feedback?.let { InfoCard(it) }

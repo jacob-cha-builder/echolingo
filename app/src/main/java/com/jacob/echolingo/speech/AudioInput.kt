@@ -3,14 +3,20 @@ package com.jacob.echolingo.speech
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.NoiseSuppressor
 import android.media.projection.MediaProjection
+import android.os.Build
 import com.jacob.echolingo.capture.CaptureService
 import com.jacob.echolingo.data.Settings
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -53,13 +59,177 @@ private fun AudioRecord.ensureInitialized(label: String): AudioRecord {
     return this
 }
 
+class MicRouteHandle(
+    private val audioManager: AudioManager?,
+    private val usedModernComm: Boolean,
+    private val usedLegacySco: Boolean,
+    val preferredInput: AudioDeviceInfo?,
+    val deviceLabel: String,
+) : AutoCloseable {
+    @Suppress("DEPRECATION")
+    override fun close() {
+        val am = audioManager ?: return
+        runCatching {
+            if (usedModernComm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.clearCommunicationDevice()
+            } else if (usedLegacySco) {
+                am.stopBluetoothSco()
+                am.isBluetoothScoOn = false
+            }
+        }
+    }
+}
+
+/**
+ * Optionally routes connected Bluetooth earbuds (BLE Audio / HFP SCO) or USB-C/wired external mics
+ * into AudioRecord for vastly cleaner close-to-mouth capture. Always restores routing on close().
+ */
+@Suppress("DEPRECATION")
+fun acquirePreferredMicRoute(context: Context, preferExternal: Boolean): MicRouteHandle {
+    if (!preferExternal) {
+        return MicRouteHandle(null, usedModernComm = false, usedLegacySco = false, preferredInput = null, deviceLabel = "내장 마이크")
+    }
+    val am = context.getSystemService(AudioManager::class.java)
+        ?: return MicRouteHandle(null, false, false, null, "내장 마이크")
+
+    val inputs = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
+    val preferredInput = inputs.firstOrNull { dev ->
+        dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+            dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+            dev.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+            dev.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+            dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+    }
+
+    var usedModernComm = false
+    var usedLegacySco = false
+    var label = "내장 마이크"
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val btComm = am.availableCommunicationDevices.firstOrNull { dev ->
+            dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                dev.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+        }
+        if (btComm != null && runCatching { am.setCommunicationDevice(btComm) }.getOrDefault(false)) {
+            usedModernComm = true
+            val name = btComm.productName?.toString()?.takeIf { it.isNotBlank() } ?: "외장/블루투스"
+            val kind = when (btComm.type) {
+                AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "블루투스"
+                else -> "유선/USB"
+            }
+            label = "$name ($kind)"
+        }
+    } else if (preferredInput?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+        runCatching {
+            am.startBluetoothSco()
+            am.isBluetoothScoOn = true
+            usedLegacySco = true
+            val name = preferredInput.productName?.toString()?.takeIf { it.isNotBlank() } ?: "블루투스 이어폰"
+            label = "$name (블루투스)"
+        }
+    }
+
+    if (label == "내장 마이크" && preferredInput != null) {
+        val name = preferredInput.productName?.toString()?.takeIf { it.isNotBlank() } ?: "외장 마이크"
+        val kind = when (preferredInput.type) {
+            AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "블루투스"
+            else -> "유선/USB"
+        }
+        label = "$name ($kind)"
+    }
+
+    return MicRouteHandle(am, usedModernComm, usedLegacySco, preferredInput, label)
+}
+
 @SuppressLint("MissingPermission")
-fun micRecord(): AudioRecord = AudioRecord.Builder()
+fun micRecord(preferredInput: AudioDeviceInfo? = null): AudioRecord = AudioRecord.Builder()
     .setAudioSource(MediaRecorder.AudioSource.MIC)
     .setAudioFormat(FORMAT)
     .setBufferSizeInBytes(bufferBytes())
     .build()
     .ensureInitialized("마이크")
+    .apply {
+        if (preferredInput != null) {
+            runCatching { setPreferredDevice(preferredInput) }
+        }
+    }
+
+/**
+ * Records a short 16kHz mono PCM clip into an in-memory 44-byte RIFF WAV ByteArray (never saved to disk)
+ * for Gemma 4 multimodal pronunciation coaching. Stops early when [shouldStop] returns true.
+ */
+@SuppressLint("MissingPermission")
+suspend fun recordShortWavInMemory(
+    context: Context,
+    maxSeconds: Int = 6,
+    shouldStop: () -> Boolean = { false },
+    onLevel: (Float) -> Unit = {},
+): ByteArray = withContext(Dispatchers.IO) {
+    val preferExternal = Settings(context).preferExternalMic
+    val route = acquirePreferredMicRoute(context, preferExternal)
+    val record = micRecord(route.preferredInput)
+    val pcmOut = ByteArrayOutputStream(SAMPLE_RATE * 2 * maxSeconds)
+    val readBuf = ShortArray(1024)
+    val maxSamples = SAMPLE_RATE * maxSeconds
+    var totalSamples = 0
+    val cancelHandle = coroutineContext[Job]?.invokeOnCompletion {
+        runCatching { record.stop() }
+    }
+    try {
+        CaptureService.setStudyMicPaused(true)
+        record.startRecording()
+        while (totalSamples < maxSamples && !shouldStop()) {
+            currentCoroutineContext().ensureActive()
+            val n = record.read(readBuf, 0, readBuf.size)
+            if (n <= 0) continue
+            var sumSq = 0.0
+            val bb = ByteBuffer.allocate(n * 2).order(ByteOrder.LITTLE_ENDIAN)
+            for (i in 0 until n) {
+                val s = readBuf[i]
+                bb.putShort(s)
+                val f = s / 32768f
+                sumSq += (f * f).toDouble()
+            }
+            pcmOut.write(bb.array())
+            totalSamples += n
+            val rms = sqrt(sumSq / n).toFloat()
+            onLevel((rms * 5f).coerceIn(0f, 1f))
+        }
+        val pcmBytes = pcmOut.toByteArray()
+        wrapPcm16AsWav(pcmBytes, SAMPLE_RATE, channels = 1)
+    } finally {
+        cancelHandle?.dispose()
+        onLevel(0f)
+        readBuf.fill(0)
+        runCatching { record.stop() }
+        runCatching { record.release() }
+        route.close()
+        CaptureService.setStudyMicPaused(false)
+    }
+}
+
+private fun wrapPcm16AsWav(pcmBytes: ByteArray, sampleRate: Int, channels: Int): ByteArray {
+    val byteRate = sampleRate * channels * 2
+    val blockAlign = channels * 2
+    val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+        put("RIFF".toByteArray(Charsets.US_ASCII))
+        putInt(36 + pcmBytes.size)
+        put("WAVE".toByteArray(Charsets.US_ASCII))
+        put("fmt ".toByteArray(Charsets.US_ASCII))
+        putInt(16)
+        putShort(1) // PCM
+        putShort(channels.toShort())
+        putInt(sampleRate)
+        putInt(byteRate)
+        putShort(blockAlign.toShort())
+        putShort(16) // 16-bit
+        put("data".toByteArray(Charsets.US_ASCII))
+        putInt(pcmBytes.size)
+    }.array()
+    return header + pcmBytes
+}
 
 private fun attachNoiseSuppressor(record: AudioRecord): NoiseSuppressor? = runCatching {
     if (NoiseSuppressor.isAvailable()) {

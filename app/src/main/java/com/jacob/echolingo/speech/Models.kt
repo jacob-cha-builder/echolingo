@@ -1,6 +1,7 @@
 package com.jacob.echolingo.speech
 
 import android.content.Context
+import com.jacob.echolingo.data.DenoiserMode
 import com.jacob.echolingo.data.Settings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -100,6 +101,11 @@ object Models {
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx",
         minBytes = 300_000L,
     )
+    val DPDFNET4 = Spec(
+        "dpdfnet4.onnx",
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/dpdfnet4.onnx",
+        minBytes = 8_000_000L,
+    )
 
     // Zipformer Korean
     val ENCODER = Spec("ko-encoder.int8.onnx", "$KOREAN_ASR/encoder-epoch-99-avg-1.int8.onnx", minBytes = 10_000_000L)
@@ -136,9 +142,20 @@ object Models {
     val installedModels: StateFlow<Set<SttModel>> = _installedModels
     private val _installedSizes = MutableStateFlow<Map<SttModel, Long>>(emptyMap())
     val installedSizes: StateFlow<Map<SttModel, Long>> = _installedSizes
-    private val _gtcrnInstalled = MutableStateFlow(false)
-    val gtcrnInstalled: StateFlow<Boolean> = _gtcrnInstalled
+    private val _denoiserSizes = MutableStateFlow<Map<DenoiserMode, Long>>(emptyMap())
+    val denoiserSizes: StateFlow<Map<DenoiserMode, Long>> = _denoiserSizes
     private var activeJob: Job? = null
+
+    fun denoiserSpecFor(mode: DenoiserMode): Spec? = when (mode) {
+        DenoiserMode.OFF -> null
+        DenoiserMode.GTCRN -> GTCRN
+        DenoiserMode.DPDFNET4 -> DPDFNET4
+    }
+
+    fun denoiserReady(context: Context, mode: DenoiserMode): Boolean {
+        val spec = denoiserSpecFor(mode) ?: return true
+        return File(dir(context), spec.file).length() >= spec.minBytes
+    }
 
     fun asrOnlySpecsFor(model: SttModel): List<Spec> = when (model) {
         SttModel.QWEN3_ASR -> listOf(QWEN3_CONV, QWEN3_ENC, QWEN3_DEC, QWEN3_VOCAB, QWEN3_MERGES, QWEN3_TOK_CFG)
@@ -155,7 +172,7 @@ object Models {
     fun voiceEnrollReady(context: Context): Boolean =
         listOf(VAD, SPEAKER).all { spec -> File(dir(context), spec.file).length() >= spec.minBytes }
 
-    fun gtcrnReady(context: Context): Boolean = File(dir(context), GTCRN.file).length() >= GTCRN.minBytes
+    fun gtcrnReady(context: Context): Boolean = denoiserReady(context, DenoiserMode.GTCRN)
 
     fun path(context: Context, spec: Spec): String = File(dir(context), spec.file).absolutePath
 
@@ -179,9 +196,17 @@ object Models {
                     sizes[m] = sz
                 }
             }
+            val dnSizes = LinkedHashMap<DenoiserMode, Long>()
+            for (dm in listOf(DenoiserMode.GTCRN, DenoiserMode.DPDFNET4)) {
+                val spec = denoiserSpecFor(dm) ?: continue
+                val f = File(dir(appContext), spec.file)
+                if (f.isFile && f.length() >= spec.minBytes) {
+                    dnSizes[dm] = f.length()
+                }
+            }
             _installedModels.value = installed
             _installedSizes.value = sizes
-            _gtcrnInstalled.value = gtcrnReady(appContext)
+            _denoiserSizes.value = dnSizes
         }
     }
 
@@ -203,27 +228,29 @@ object Models {
         return freed
     }
 
-    fun deleteGtcrn(context: Context): Long {
-        val f = File(dir(context), GTCRN.file)
+    fun deleteDenoiser(context: Context, mode: DenoiserMode): Long {
+        val spec = denoiserSpecFor(mode) ?: return 0L
+        val f = File(dir(context), spec.file)
         val len = if (f.exists()) f.length() else 0L
         val deleted = f.delete()
         refreshInstalled(context)
         return if (deleted) len else 0L
     }
 
-    fun downloadGtcrn(context: Context, onReady: () -> Unit = {}) {
+    fun downloadDenoiser(context: Context, mode: DenoiserMode, onReady: () -> Unit = {}) {
+        val spec = denoiserSpecFor(mode) ?: return
         if (_downloadState.value.inProgress) return
         val appContext = context.applicationContext
-        _downloadState.value = DownloadUiState(inProgress = true, currentFile = GTCRN.file)
+        _downloadState.value = DownloadUiState(inProgress = true, currentFile = spec.file)
         activeJob = scope.launch {
             try {
                 dir(appContext).mkdirs()
-                val target = File(dir(appContext), GTCRN.file)
-                if (target.length() < GTCRN.minBytes) {
-                    downloadFile(GTCRN.url, target, GTCRN.minBytes) { p, doneMb, totalMb ->
+                val target = File(dir(appContext), spec.file)
+                if (target.length() < spec.minBytes) {
+                    downloadFile(spec.url, target, spec.minBytes) { p, doneMb, totalMb ->
                         _downloadState.value = DownloadUiState(
                             inProgress = true,
-                            currentFile = GTCRN.file,
+                            currentFile = spec.file,
                             progress = p,
                             downloadedMb = doneMb,
                             totalMb = totalMb,
