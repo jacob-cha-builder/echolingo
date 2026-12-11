@@ -174,6 +174,9 @@ interface UtteranceDao {
     @Query("SELECT * FROM utterances ORDER BY createdAt DESC LIMIT 100")
     fun recent(): Flow<List<Utterance>>
 
+    @Query("SELECT * FROM utterances ORDER BY createdAt DESC LIMIT :limit")
+    suspend fun recentOnce(limit: Int = 50): List<Utterance>
+
     @Query("DELETE FROM utterances WHERE id = :id")
     suspend fun delete(id: Long)
 

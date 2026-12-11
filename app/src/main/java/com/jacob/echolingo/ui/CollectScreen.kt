@@ -3,6 +3,8 @@ package com.jacob.echolingo.ui
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionConfig
@@ -59,6 +61,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -71,6 +74,7 @@ import com.jacob.echolingo.capture.CaptureService
 import com.jacob.echolingo.data.AppDatabase
 import com.jacob.echolingo.data.DailyDeckManager
 import com.jacob.echolingo.data.DenoiserMode
+import com.jacob.echolingo.data.MicSourcePreset
 import com.jacob.echolingo.data.Settings
 import com.jacob.echolingo.data.Source
 import com.jacob.echolingo.llm.LocalLlmEngine
@@ -80,6 +84,7 @@ import com.jacob.echolingo.speech.Models
 import com.jacob.echolingo.speech.SttModel
 import com.jacob.echolingo.speech.VoiceEnrollment
 import com.jacob.echolingo.update.AppUpdater
+import com.jacob.echolingo.update.DiagnosticExporter
 import com.jacob.echolingo.update.PatchNotes
 import com.jacob.echolingo.work.PatternWorker
 import com.jacob.echolingo.work.StudyNotifications
@@ -122,8 +127,9 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
         .collectAsStateWithLifecycle(emptyList())
 
     var sttModel by remember { mutableStateOf(settings.sttModel) }
-    val modelsReady = sttModel in installedStt
-    val voiceEnrollReady = installedStt.isNotEmpty() || remember(installedStt) { Models.voiceEnrollReady(context) }
+    val modelsReady = sttModel.isBuiltIn || sttModel in installedStt
+    val mediaReady = if (sttModel.isBuiltIn) installedStt.any { !it.isBuiltIn } else modelsReady
+    val voiceEnrollReady = installedStt.any { !it.isBuiltIn } || remember(installedStt) { Models.voiceEnrollReady(context) }
 
     var meOnly by remember { mutableStateOf(settings.meOnly) }
     var threshold by remember { mutableFloatStateOf(settings.speakerThreshold) }
@@ -132,9 +138,16 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
     var micHighBoost by remember { mutableStateOf(settings.micHighBoost) }
     var denoiserMode by remember { mutableStateOf(settings.denoiserMode) }
     var preferExternalMic by remember { mutableStateOf(settings.preferExternalMic) }
+    var micSourcePreset by remember { mutableStateOf(settings.micSourcePreset) }
+    var keepCaptureScreenOff by remember { mutableStateOf(settings.keepCaptureScreenOff) }
     var notificationsEnabled by remember { mutableStateOf(settings.notificationsEnabled) }
     var hasVoiceprint by remember { mutableStateOf(settings.voiceprint != null) }
     var message by remember { mutableStateOf<String?>(null) }
+
+    var logGitRepo by remember { mutableStateOf(settings.logGitRepo) }
+    var logGitToken by remember { mutableStateOf(settings.logGitToken) }
+    var showGitUploadFields by remember { mutableStateOf(false) }
+    var logExportBusy by remember { mutableStateOf(false) }
 
     var localLlmId by remember { mutableStateOf(settings.localLlmId) }
     var localLlmUseGpu by remember { mutableStateOf(settings.localLlmUseGpu) }
@@ -380,7 +393,11 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             ToggleRow(
                                 title = "🎙 마이크 수집",
-                                subtitle = "내 목소리 및 주변 대화",
+                                subtitle = if (sttModel.isBuiltIn) {
+                                    "폰 기본 음성인식 (구글/삼성 멀티마이크 · 0MB)"
+                                } else {
+                                    "내 목소리 및 주변 대화 (${sttModel.label.substringBefore(" (")})"
+                                },
                                 checked = micActive,
                                 enabled = (modelsReady || micActive) && !enrollState.inProgress,
                             ) { on ->
@@ -390,11 +407,18 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                             }
                             if (micActive) {
                                 LinearProgressIndicator(progress = { micLevel }, modifier = Modifier.fillMaxWidth())
-                                val devTag = if (activeMicDevice.isNotBlank()) " · 입력: $activeMicDevice" else ""
-                                Text(
-                                    "실시간 음량 ${"%.3f".format(micRms)} (차단 기준 ${"%.3f".format(minMicRms)})$devTag",
-                                    style = MaterialTheme.typography.labelSmall,
-                                )
+                                if (sttModel.isBuiltIn) {
+                                    Text(
+                                        "입력: ${activeMicDevice.ifBlank { "폰 기본 음성인식" }}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                } else {
+                                    val devTag = if (activeMicDevice.isNotBlank()) " · 입력: $activeMicDevice" else ""
+                                    Text(
+                                        "실시간 음량 ${"%.3f".format(micRms)} (차단 기준 ${"%.3f".format(minMicRms)})$devTag",
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
                             }
                         }
 
@@ -405,11 +429,18 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                 title = "📺 폰 소리 수집",
                                 subtitle = "유튜브·영상·미디어 등 (켤 때 화면 캡처 동의)",
                                 checked = mediaActive,
-                                enabled = (modelsReady || mediaActive) && !enrollState.inProgress,
+                                enabled = (mediaReady || mediaActive) && !enrollState.inProgress,
                             ) { on ->
                                 message = null
                                 VoiceEnrollment.clearMessage()
                                 if (on) withMic(::launchMediaConsent) else CaptureService.stopMedia(context)
+                            }
+                            if (sttModel.isBuiltIn && !mediaReady) {
+                                Text(
+                                    "폰 소리(유튜브) 수집을 쓰려면 아래에서 Whisper 또는 SenseVoice 모델을 1개 내려받으세요.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
                             if (mediaActive) {
                                 LinearProgressIndicator(progress = { mediaLevel }, modifier = Modifier.fillMaxWidth())
@@ -419,13 +450,34 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                 )
                             }
                         }
+
+                        HorizontalDivider()
+
+                        ToggleRow(
+                            title = "🌙 화면 꺼져도 계속 수집하기",
+                            subtitle = if (keepCaptureScreenOff) {
+                                "켜짐: 화면이 꺼져도 마이크 수집 유지 (배터리 소모 증가)"
+                            } else {
+                                "꺼짐 (권장): 화면이 꺼지면 마이크 자동 일시중지 · 배터리 절약"
+                            },
+                            checked = keepCaptureScreenOff,
+                        ) { on ->
+                            keepCaptureScreenOff = on
+                            settings.keepCaptureScreenOff = on
+                            CaptureService.syncScreenOffPolicy(context)
+                            message = if (on) {
+                                "화면이 꺼져도 마이크 수집을 계속 유지합니다."
+                            } else {
+                                "화면이 꺼지면 마이크 수집을 자동으로 일시중지해 배터리를 절약합니다."
+                            }
+                        }
                     }
                 }
 
                 if (running) {
                     OutlinedButton(onClick = { CaptureService.stop(context) }) { Text("■ 전체 수집 중지") }
                 }
-                if (!batteryUnrestricted) {
+                if (keepCaptureScreenOff && !batteryUnrestricted) {
                     @SuppressLint("BatteryLife")
                     OutlinedButton(onClick = {
                         val intent = Intent(
@@ -437,7 +489,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                 context.startActivity(Intent(AndroidSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                             }
                     }) {
-                        Text("⚡ 화면 꺼져도 계속 수집하기 (배터리 제한 해제)")
+                        Text("⚡ 안드로이드 배터리 제한 해제 (화면 꺼짐 수집 안정화)")
                     }
                 }
             }
@@ -454,8 +506,13 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
             OutlinedCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("오늘의 패턴 만들기", style = MaterialTheme.typography.titleMedium)
+                    val autoRefineBadge = if (localChargingOnly) {
+                        "🔋 충전 중일 때만 30분 자동 정제"
+                    } else {
+                        "⚡ 배터리 사용 중에도 30분 자동 정제"
+                    }
                     Text(
-                        "대기 문장 ${pending}개 · 30분마다 자동 정제되며, 반복해서 말한 표현을 우선 추출합니다.",
+                        "대기 문장 ${pending}개 · $autoRefineBadge · 반복 표현 우선 추출",
                         style = MaterialTheme.typography.bodySmall,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -666,18 +723,22 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
         item {
             HorizontalDivider()
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("음성 인식 모델 (온디바이스 STT)", style = MaterialTheme.typography.titleMedium)
+                Text("음성 인식 모델 (STT)", style = MaterialTheme.typography.titleMedium)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     SttModel.entries.forEach { m ->
-                        val ready = m in installedStt
+                        val ready = m.isBuiltIn || m in installedStt
                         FilterChip(
                             selected = sttModel == m,
                             onClick = {
                                 sttModel = m
                                 settings.sttModel = m
+                                if (micActive && ready) {
+                                    CaptureService.restartMicIfActive(context)
+                                    message = "음성 인식 모델을 '${m.label.substringBefore(" (")}'로 즉시 전환했어요."
+                                }
                             },
                             label = {
                                 Text(if (ready) "✓ ${m.label.substringBefore(" (")}" else m.label.substringBefore(" ("))
@@ -687,7 +748,9 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                 }
                 Text("${sttModel.label} · ${sttModel.sizeHint}", style = MaterialTheme.typography.bodyMedium)
                 Text(sttModel.description, style = MaterialTheme.typography.bodySmall)
-                if (sttDownload.inProgress) {
+                if (sttModel.isBuiltIn) {
+                    Text("✓ 기기 내장 (다운로드 0MB · 바로 사용 가능)", style = MaterialTheme.typography.bodySmall)
+                } else if (sttDownload.inProgress) {
                     val file = sttDownload.currentFile.orEmpty()
                     val mbInfo = if (sttDownload.totalMb > 0f) {
                         " (${"%.1f".format(sttDownload.downloadedMb)} / ${"%.1f".format(sttDownload.totalMb)} MB)"
@@ -716,6 +779,30 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                             }
                         }
                     }
+                }
+                if (!sttModel.isBuiltIn) {
+                    HorizontalDivider()
+                    Text("🎙 마이크 입력 소스 (온디바이스 STT 전용)", style = MaterialTheme.typography.titleSmall)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        MicSourcePreset.entries.forEach { preset ->
+                            FilterChip(
+                                selected = micSourcePreset == preset,
+                                onClick = {
+                                    micSourcePreset = preset
+                                    settings.micSourcePreset = preset
+                                    if (micActive) {
+                                        CaptureService.restartMicIfActive(context)
+                                        message = "마이크 소스를 '${preset.label}'로 즉시 변경했어요."
+                                    }
+                                },
+                                label = { Text(preset.label) },
+                            )
+                        }
+                    }
+                    Text(micSourcePreset.description, style = MaterialTheme.typography.bodySmall)
                 }
                 HorizontalDivider()
                 Text("✨ AI 노이즈·울림 제거 (소프트웨어 후처리)", style = MaterialTheme.typography.titleSmall)
@@ -908,7 +995,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                 )
                 ToggleRow(
                     title = "🎧 블루투스 이어폰·외장 마이크 우선 수음",
-                    subtitle = "버즈·에어팟·USB-C 마이크 연결 시 입에 가까운 외장 마이크로 우선 수집 (다음 수집 시작 시 반영)",
+                    subtitle = "버즈·에어팟·USB-C 마이크 연결 시 입에 가까운 외장 마이크로 우선 수집 (즉시 반영)",
                     checked = preferExternalMic,
                 ) { on ->
                     if (on) {
@@ -916,16 +1003,16 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                             preferExternalMic = true
                             settings.preferExternalMic = true
                             if (micActive) {
-                                CaptureService.startMic(context)
-                                message = "블루투스/외장 마이크 경로로 재연결했습니다."
+                                CaptureService.restartMicIfActive(context)
+                                message = "블루투스/외장 마이크 경로로 즉시 재연결했습니다."
                             }
                         }
                     } else {
                         preferExternalMic = false
                         settings.preferExternalMic = false
                         if (micActive) {
-                            CaptureService.startMic(context)
-                            message = "내장 마이크 경로로 전환했습니다."
+                            CaptureService.restartMicIfActive(context)
+                            message = "내장 마이크 경로로 즉시 전환했습니다."
                         }
                     }
                 }
@@ -1010,6 +1097,128 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                     onValueChangeFinished = { settings.speakerThreshold = threshold },
                     valueRange = 0.3f..0.8f,
                 )
+            }
+        }
+
+        // 7. Diagnostic / Evaluation Log Export (Clipboard, Share, or Private GitHub Repo)
+        item {
+            HorizontalDivider()
+            OutlinedCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("🧪 테스트 로그 수집 · 내보내기", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "최근 수집 문장(최대 50개) + 패턴(최대 25개) + 오디오/AI 설정을 JSON으로 묶어 품질 점검에 활용합니다. (오디오 파일 없음)",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedButton(
+                            enabled = !logExportBusy,
+                            onClick = {
+                                scope.launch {
+                                    logExportBusy = true
+                                    try {
+                                        val report = DiagnosticExporter.buildReportJson(context, db, settings)
+                                        val cm = context.getSystemService(ClipboardManager::class.java)
+                                        cm?.setPrimaryClip(ClipData.newPlainText("EchoLingo Diagnostic Report", report))
+                                        message = "📋 진단 리포트를 클립보드에 복사했어요! 채팅에 붙여넣어 품질 점검을 받으세요."
+                                    } catch (e: Exception) {
+                                        message = "리포트 복사 실패: ${e.message ?: e.toString()}"
+                                    } finally {
+                                        logExportBusy = false
+                                    }
+                                }
+                            },
+                        ) { Text("📋 리포트 복사") }
+                        OutlinedButton(
+                            enabled = !logExportBusy,
+                            onClick = {
+                                scope.launch {
+                                    logExportBusy = true
+                                    try {
+                                        val report = DiagnosticExporter.buildReportJson(context, db, settings)
+                                        val send = Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_SUBJECT, "EchoLingo 진단 리포트 (v$versionName)")
+                                            putExtra(Intent.EXTRA_TEXT, report)
+                                        }
+                                        context.startActivity(Intent.createChooser(send, "EchoLingo 진단 리포트 공유"))
+                                    } catch (e: Exception) {
+                                        message = "리포트 공유 실패: ${e.message ?: e.toString()}"
+                                    } finally {
+                                        logExportBusy = false
+                                    }
+                                }
+                            },
+                        ) { Text("📤 공유하기") }
+                    }
+
+                    TextButton(
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                        onClick = { showGitUploadFields = !showGitUploadFields },
+                    ) {
+                        Text(
+                            if (showGitUploadFields) "☁️ 비공개 GitHub 업로드 접기 ▲" else "☁️ 비공개 GitHub 레포로 바로 올리기 ▼",
+                        )
+                    }
+
+                    if (showGitUploadFields) {
+                        Text(
+                            "개인 말소리 보호를 위해 반드시 비공개 레포(예: jacob-cha-builder/echolingo-logs)와 본인 Fine-grained PAT(Contents: Read & Write)만 입력하세요. 토큰은 이 기기에만 저장됩니다.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        OutlinedTextField(
+                            value = logGitRepo,
+                            onValueChange = {
+                                logGitRepo = it
+                                settings.logGitRepo = it
+                            },
+                            label = { Text("비공개 레포 (owner/repo)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = logGitToken,
+                            onValueChange = {
+                                logGitToken = it
+                                settings.logGitToken = it
+                            },
+                            label = { Text("GitHub PAT (기기 로컬 저장)") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Button(
+                            enabled = !logExportBusy && logGitRepo.isNotBlank() && logGitToken.isNotBlank(),
+                            onClick = {
+                                scope.launch {
+                                    logExportBusy = true
+                                    try {
+                                        val report = DiagnosticExporter.buildReportJson(context, db, settings)
+                                        val path = DiagnosticExporter.uploadToPrivateGitHub(logGitRepo, logGitToken, report)
+                                        message = "☁️ 비공개 깃 업로드 완료! ($logGitRepo / $path)"
+                                    } catch (e: Exception) {
+                                        message = e.message ?: "비공개 깃 업로드 실패"
+                                    } finally {
+                                        logExportBusy = false
+                                    }
+                                }
+                            },
+                        ) {
+                            if (logExportBusy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                )
+                                Spacer(Modifier.size(8.dp))
+                                Text("업로드 중…")
+                            } else {
+                                Text("☁️ 비공개 깃에 로그 업로드")
+                            }
+                        }
+                    }
+                }
             }
         }
 

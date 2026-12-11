@@ -5,6 +5,17 @@ import com.jacob.echolingo.llm.LocalLlmModels
 import com.jacob.echolingo.speech.SttModel
 import java.time.LocalDate
 
+enum class MicSourcePreset(val id: String, val label: String, val androidSource: Int, val description: String) {
+    MIC("mic", "기본 MIC (권장)", android.media.MediaRecorder.AudioSource.MIC, "안드로이드 기본 마이크 프리앰프 사용"),
+    VOICE_COMM("voice_comm", "통화용 (AEC·빔포밍)", android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION, "통화용 에코 제거·음성 선명도 DSP 사용 (기기에 따라 음량 차이 있음)"),
+    CAMCORDER("camcorder", "캠코더 (상단/원거리)", android.media.MediaRecorder.AudioSource.CAMCORDER, "폰을 책상에 두고 쓸 때 상단/원거리 마이크 우선"),
+    ;
+
+    companion object {
+        fun fromId(id: String?): MicSourcePreset = entries.firstOrNull { it.id == id } ?: MIC
+    }
+}
+
 enum class DenoiserMode(val id: String, val label: String, val sizeHint: String, val description: String) {
     OFF("off", "끄기", "", "기본 85Hz 잡음 제거 + RMS 자동 레벨링만 사용"),
     GTCRN("gtcrn", "GTCRN (초경량)", "0.5MB", "매우 가볍고 빠른 AI 소음 제거"),
@@ -102,6 +113,25 @@ class Settings(context: Context) {
     var preferExternalMic: Boolean
         get() = prefs.getBoolean("prefer_external_mic", false)
         set(v) = prefs.edit().putBoolean("prefer_external_mic", v).apply()
+
+    // Default MIC per audio guardrail; user can test VOICE_COMMUNICATION or CAMCORDER.
+    var micSourcePreset: MicSourcePreset
+        get() = MicSourcePreset.fromId(prefs.getString("mic_source_preset", null))
+        set(v) = prefs.edit().putString("mic_source_preset", v.id).apply()
+
+    // Explicit ON/OFF switch for screen-off capture (default OFF to protect battery!).
+    var keepCaptureScreenOff: Boolean
+        get() = prefs.getBoolean("keep_capture_screen_off", false)
+        set(v) = prefs.edit().putBoolean("keep_capture_screen_off", v).apply()
+
+    // Optional private GitHub log repo & user-supplied fine-grained PAT (stored locally on device only).
+    var logGitRepo: String
+        get() = prefs.getString("log_git_repo", "jacob-cha-builder/echolingo-logs") ?: "jacob-cha-builder/echolingo-logs"
+        set(v) = prefs.edit().putString("log_git_repo", v.trim()).apply()
+
+    var logGitToken: String
+        get() = prefs.getString("log_git_token", "") ?: ""
+        set(v) = prefs.edit().putString("log_git_token", v.trim()).apply()
 
     var practiceDifficulty: PracticeDifficulty
         get() = PracticeDifficulty.fromId(prefs.getString("practice_difficulty", null))

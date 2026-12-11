@@ -144,17 +144,29 @@ fun acquirePreferredMicRoute(context: Context, preferExternal: Boolean): MicRout
 }
 
 @SuppressLint("MissingPermission")
-fun micRecord(preferredInput: AudioDeviceInfo? = null): AudioRecord = AudioRecord.Builder()
-    .setAudioSource(MediaRecorder.AudioSource.MIC)
-    .setAudioFormat(FORMAT)
-    .setBufferSizeInBytes(bufferBytes())
-    .build()
-    .ensureInitialized("마이크")
-    .apply {
-        if (preferredInput != null) {
-            runCatching { setPreferredDevice(preferredInput) }
-        }
+fun micRecord(
+    preferredInput: AudioDeviceInfo? = null,
+    audioSource: Int = MediaRecorder.AudioSource.MIC,
+): AudioRecord {
+    val primary = runCatching {
+        AudioRecord.Builder()
+            .setAudioSource(audioSource)
+            .setAudioFormat(FORMAT)
+            .setBufferSizeInBytes(bufferBytes())
+            .build()
+            .ensureInitialized("마이크")
+    }.getOrNull()
+    val rec = primary ?: AudioRecord.Builder()
+        .setAudioSource(MediaRecorder.AudioSource.MIC)
+        .setAudioFormat(FORMAT)
+        .setBufferSizeInBytes(bufferBytes())
+        .build()
+        .ensureInitialized("마이크")
+    if (preferredInput != null) {
+        runCatching { rec.setPreferredDevice(preferredInput) }
     }
+    return rec
+}
 
 /**
  * Records a short 16kHz mono PCM clip into an in-memory 44-byte RIFF WAV ByteArray (never saved to disk)

@@ -25,16 +25,16 @@ enum class SttModel(
     val description: String,
     val sizeHint: String,
 ) {
-    QWEN3_ASR(
-        id = "qwen3_asr",
-        label = "Qwen3-ASR 0.6B (최신 LLM-STT)",
-        description = "알리바바 2026 차세대 LLM 기반 STT · 구어체·한영 혼용·문맥 복원 강력",
-        sizeHint = "약 940MB",
+    ANDROID_BUILTIN(
+        id = "android_builtin",
+        label = "📱 폰 기본 음성인식 (추천 · 초고정확)",
+        description = "구글/삼성 내장 멀티마이크 STT 활용 · 용량 0MB · 배터리 최소 · 일상 한국어 최강 (마이크 전용)",
+        sizeHint = "0MB (내장)",
     ),
     WHISPER_TURBO(
         id = "whisper_turbo",
-        label = "Whisper Turbo (최고 정확도)",
-        description = "OpenAI Large-v3-Turbo 한국어 고정 · 구어체·문장부호·한영 혼용 최강",
+        label = "Whisper Turbo (온디바이스 최강)",
+        description = "OpenAI Large-v3-Turbo 한국어 고정 · 오프라인/폰 소리 수집 겸용 최강",
         sizeHint = "약 1.0GB",
     ),
     WHISPER_SMALL(
@@ -49,6 +49,12 @@ enum class SttModel(
         description = "매우 빠르고 가벼움 · 한국어(ko) 고정 모드로 오인식 대폭 감소",
         sizeHint = "약 260MB",
     ),
+    QWEN3_ASR(
+        id = "qwen3_asr",
+        label = "Qwen3-ASR 0.6B (실험)",
+        description = "알리바바 0.6B LLM-STT · 한국어 고정 미지원 (Whisper Turbo 추천)",
+        sizeHint = "약 940MB",
+    ),
     ZIPFORMER_KO(
         id = "zipformer_ko",
         label = "Zipformer (초경량)",
@@ -56,8 +62,10 @@ enum class SttModel(
         sizeHint = "약 110MB",
     );
 
+    val isBuiltIn: Boolean get() = this == ANDROID_BUILTIN
+
     companion object {
-        fun fromId(id: String?): SttModel = entries.firstOrNull { it.id == id } ?: SENSEVOICE
+        fun fromId(id: String?): SttModel = entries.firstOrNull { it.id == id } ?: ANDROID_BUILTIN
     }
 }
 
@@ -158,6 +166,7 @@ object Models {
     }
 
     fun asrOnlySpecsFor(model: SttModel): List<Spec> = when (model) {
+        SttModel.ANDROID_BUILTIN -> emptyList()
         SttModel.QWEN3_ASR -> listOf(QWEN3_CONV, QWEN3_ENC, QWEN3_DEC, QWEN3_VOCAB, QWEN3_MERGES, QWEN3_TOK_CFG)
         SttModel.WHISPER_TURBO -> listOf(WHISPER_TURBO_ENC, WHISPER_TURBO_DEC, WHISPER_TURBO_TOKENS)
         SttModel.WHISPER_SMALL -> listOf(WHISPER_SMALL_ENC, WHISPER_SMALL_DEC, WHISPER_SMALL_TOKENS)
@@ -165,7 +174,16 @@ object Models {
         SttModel.ZIPFORMER_KO -> listOf(ENCODER, DECODER, JOINER, TOKENS)
     }
 
-    fun specsFor(model: SttModel): List<Spec> = listOf(VAD, SPEAKER) + asrOnlySpecsFor(model)
+    fun specsFor(model: SttModel): List<Spec> = when (model) {
+        SttModel.ANDROID_BUILTIN -> emptyList()
+        else -> listOf(VAD, SPEAKER) + asrOnlySpecsFor(model)
+    }
+
+    /** Returns the best installed ONNX STT model (for media/YouTube capture when ANDROID_BUILTIN is selected). */
+    fun bestInstalledOnnxModel(context: Context): SttModel? {
+        val preferred = listOf(SttModel.WHISPER_TURBO, SttModel.WHISPER_SMALL, SttModel.SENSEVOICE, SttModel.QWEN3_ASR, SttModel.ZIPFORMER_KO)
+        return preferred.firstOrNull { ready(context, it) }
+    }
 
     fun qwen3TokenizerDir(context: Context): String = File(dir(context), "qwen3-asr/tokenizer").absolutePath
 

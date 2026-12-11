@@ -45,7 +45,13 @@ class SpeechEngine private constructor(private val context: Context) {
 
     private fun getRecognizer(): Pair<OfflineRecognizer, SttModel> {
         check(!closed) { "SpeechEngine has been closed" }
-        val desired = Settings(context).sttModel
+        val configured = Settings(context).sttModel
+        val desired = if (configured.isBuiltIn) {
+            Models.bestInstalledOnnxModel(context)
+                ?: throw IllegalStateException("폰 소리(유튜브) 수집에는 Whisper/SenseVoice 등 온디바이스 STT 모델이 1개 필요합니다.")
+        } else {
+            configured
+        }
         if (recognizerRef != null && loadedSttModel != desired) {
             runCatching { recognizerRef?.release() }
             recognizerRef = null
@@ -62,6 +68,7 @@ class SpeechEngine private constructor(private val context: Context) {
         val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
         val featureDim = if (model == SttModel.WHISPER_TURBO || model == SttModel.QWEN3_ASR) 128 else 80
         val modelConfig = when (model) {
+            SttModel.ANDROID_BUILTIN -> throw IllegalStateException("ANDROID_BUILTIN uses Android SpeechRecognizer")
             SttModel.QWEN3_ASR -> OfflineModelConfig(
                 qwen3Asr = OfflineQwen3AsrModelConfig(
                     convFrontend = Models.path(context, Models.QWEN3_CONV),

@@ -9,6 +9,17 @@ data class PatchNoteEntry(
 object PatchNotes {
     val HISTORY: List<PatchNoteEntry> = listOf(
         PatchNoteEntry(
+            version = "0.7.1",
+            title = "폰 기본 음성인식(추천) · 화면 꺼짐 수집 ON/OFF · 테스트 로그 내보내기",
+            items = listOf(
+                "📱 '폰 기본 음성인식 (추천 · 초고정확)' STT 추가: 구글/삼성 내장 멀티마이크 빔포밍 STT 활용 · 다운로드 0MB · 배터리 최소 · 일상 한국어 수음 정확도 대폭 향상",
+                "🌙 '화면 꺼져도 계속 수집하기'를 실제 ON/OFF 토글로 개편 (기본 OFF): 끄면 화면이 꺼질 때 마이크 수집·WakeLock이 자동 일시중지되어 배터리 절약, 켜면 화면 꺼짐 상태에서도 수집 유지",
+                "🔋 '오늘의 패턴 만들기' 카드에 충전 중 30분 자동 정제 상태 명확 표시 + 블루투스/STT/마이크 소스 변경 시 수집 즉시 재연결 버그 수정",
+                "🎙 온디바이스 STT용 마이크 입력 소스 선택 추가 (기본 MIC 권장 / 통화용 AEC·빔포밍 / 캠코더 상단·원거리)",
+                "🧪 테스트 로그 수집 · 내보내기 추가: 최근 수집 문장·패턴·설정을 원탭 복사/공유하거나 본인 비공개 GitHub 레포(echolingo-logs)로 안전 업로드",
+            ),
+        ),
+        PatchNoteEntry(
             version = "0.7.0",
             title = "3단계 한국어 복원·미국 실생활 영어 엔진 · Qwen3 4B 추천 · 블루투스·DPDFNet4",
             items = listOf(

@@ -4,14 +4,21 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -25,6 +32,7 @@ import com.jacob.echolingo.data.Settings
 import com.jacob.echolingo.data.Source
 import com.jacob.echolingo.data.Utterance
 import com.jacob.echolingo.data.UtteranceFilter
+import com.jacob.echolingo.speech.MicRouteHandle
 import com.jacob.echolingo.speech.Models
 import com.jacob.echolingo.speech.SAMPLE_RATE
 import com.jacob.echolingo.speech.SpeechEngine
@@ -73,7 +81,80 @@ class CaptureService : LifecycleService() {
     @Volatile
     private var userPaused: Boolean = false
     @Volatile
+    private var screenOffPaused: Boolean = false
+    @Volatile
     private var lastCapturedLine: String? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var builtInRecognizer: SpeechRecognizer? = null
+    private var builtInRoute: MicRouteHandle? = null
+    private var builtInActive: Boolean = false
+    private var builtInErrorStreak: Int = 0
+    private var builtInRestartRunnable: Runnable? = null
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            val settings = Settings(this@CaptureService)
+            when (action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    if (!settings.keepCaptureScreenOff) {
+                        screenOffPaused = true
+                        releaseWakeLock()
+                        if (builtInActive) {
+                            pauseBuiltInRecognizer()
+                        }
+                        if (_micActive.value) {
+                            _micLevel.value = 0f
+                            _micRms.value = 0f
+                            _status.value = "🌙 화면 꺼짐 · 마이크 일시중지 (배터리 절약)"
+                            updateForegroundNotification()
+                        }
+                    }
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    if (screenOffPaused) {
+                        screenOffPaused = false
+                        syncWakeLock(settings)
+                        if (builtInActive && !isMicPaused()) {
+                            scheduleBuiltInListen(250L)
+                        }
+                        if (_micActive.value || _mediaActive.value) {
+                            _status.value = activeStatusText()
+                            updateForegroundNotification()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        ContextCompat.registerReceiver(this, screenReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        onStudyPauseChanged = { paused ->
+            mainHandler.post {
+                if (builtInActive) {
+                    if (paused) pauseBuiltInRecognizer() else if (!isMicPaused()) scheduleBuiltInListen(250L)
+                }
+            }
+        }
+    }
+
+    private fun isMicPaused(): Boolean = studyMicPaused || userPaused || screenOffPaused
+
+    private fun stickyReturnPolicy(settings: Settings): Int =
+        if (_micActive.value && settings.keepCaptureScreenOff) START_STICKY else START_NOT_STICKY
+
+    private fun isBuiltInSttAvailable(): Boolean {
+        if (SpeechRecognizer.isRecognitionAvailable(this)) return true
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            SpeechRecognizer.isOnDeviceRecognitionAvailable(this)
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
@@ -83,37 +164,84 @@ class CaptureService : LifecycleService() {
             ACTION_STOP_MIC -> {
                 settings.micKeepRunning = false
                 userPaused = false
+                screenOffPaused = false
                 stopMicCapture()
+                syncWakeLock(settings)
                 updateForegroundOrStop()
-                return if (_micActive.value) START_STICKY else START_NOT_STICKY
+                return stickyReturnPolicy(settings)
             }
             ACTION_STOP_MEDIA -> {
                 stopPlaybackCapture()
+                syncWakeLock(settings)
                 updateForegroundOrStop()
-                return if (_micActive.value) START_STICKY else START_NOT_STICKY
+                return stickyReturnPolicy(settings)
             }
             ACTION_TOGGLE_PAUSE -> {
                 userPaused = !userPaused
+                syncWakeLock(settings)
+                if (builtInActive) {
+                    if (userPaused) pauseBuiltInRecognizer() else if (!isMicPaused()) scheduleBuiltInListen(220L)
+                }
                 _status.value = if (userPaused) "⏸ 상단 알림에서 일시중지됨" else activeStatusText()
                 updateForegroundNotification()
-                return if (_micActive.value) START_STICKY else START_NOT_STICKY
+                return stickyReturnPolicy(settings)
             }
             ACTION_REFINE_NOW -> {
                 PatternWorker.runNow(this)
                 _status.value = "🧩 상단 알림에서 패턴 정제 시작됨"
                 updateForegroundNotification()
-                return if (_micActive.value) START_STICKY else START_NOT_STICKY
+                return stickyReturnPolicy(settings)
+            }
+            ACTION_SYNC_SCREEN_OFF -> {
+                val pm = getSystemService(PowerManager::class.java)
+                val screenInteractive = pm?.isInteractive ?: true
+                screenOffPaused = !screenInteractive && !settings.keepCaptureScreenOff
+                syncWakeLock(settings)
+                if (builtInActive) {
+                    if (isMicPaused()) pauseBuiltInRecognizer() else scheduleBuiltInListen(220L)
+                }
+                if (_micActive.value || _mediaActive.value) {
+                    _status.value = activeStatusText()
+                    updateForegroundNotification()
+                }
+                return stickyReturnPolicy(settings)
+            }
+            ACTION_RESTART_MIC -> {
+                if (!_micActive.value) return stickyReturnPolicy(settings)
+                val stt = settings.sttModel
+                if (stt.isBuiltIn) {
+                    if (!isBuiltInSttAvailable()) {
+                        _status.value = "이 기기에서 폰 기본 음성인식을 사용할 수 없어요. Whisper 또는 SenseVoice를 선택해 주세요."
+                        stopMicCapture()
+                        updateForegroundOrStop()
+                        return stickyReturnPolicy(settings)
+                    }
+                    startBuiltInMicCapture(settings)
+                } else {
+                    if (!Models.ready(this, stt)) {
+                        _status.value = "선택한 음성 모델(${stt.label})을 먼저 내려받으세요."
+                        stopMicCapture()
+                        updateForegroundOrStop()
+                        return stickyReturnPolicy(settings)
+                    }
+                    startOnnxMicCapture(SpeechEngine.get(this), settings)
+                }
+                syncWakeLock(settings)
+                syncRunningState()
+                updateForegroundNotification()
+                return stickyReturnPolicy(settings)
             }
             ACTION_STOP_ALL -> {
                 settings.micKeepRunning = false
                 userPaused = false
+                screenOffPaused = false
                 stopSelf()
                 return START_NOT_STICKY
             }
         }
 
-        // Handle OS sticky restart (intent == null) by resuming mic if user had kept it ON.
-        val stickyRestartMic = intent == null && settings.micKeepRunning
+        // Handle OS sticky restart (intent == null) ONLY if user enabled keepCaptureScreenOff & had mic ON.
+        val stickyRestartMic = intent == null && settings.micKeepRunning && settings.keepCaptureScreenOff
         val wantsMic = intent?.action == ACTION_START_MIC || stickyRestartMic
         val projectionData = intent?.let { IntentCompat.getParcelableExtra(it, EXTRA_DATA, Intent::class.java) }
         val projectionCode = intent?.getIntExtra(EXTRA_CODE, 0) ?: 0
@@ -124,7 +252,7 @@ class CaptureService : LifecycleService() {
             return START_NOT_STICKY
         }
 
-        val willHaveMic = wantsMic || micJob?.isActive == true
+        val willHaveMic = wantsMic || _micActive.value
         val willHaveMedia = wantsMedia || projection != null
         val types = foregroundTypes(willHaveMic, willHaveMedia)
 
@@ -133,33 +261,79 @@ class CaptureService : LifecycleService() {
         } catch (e: Exception) {
             stoppedWithError = true
             _status.value = "포그라운드 서비스 시작 오류: ${e.message ?: e.toString()}"
-            if (micJob == null && playbackJob == null) stopSelf()
+            if (!_micActive.value && playbackJob == null) stopSelf()
             return START_NOT_STICKY
         }
 
-        if (!Models.ready(this)) {
-            stoppedWithError = true
-            _status.value = "음성 모델이 없습니다. 먼저 모델을 내려받으세요."
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        acquireWakeLock()
-        val engine = SpeechEngine.get(this)
         stoppedWithError = false
 
         if (wantsMic) {
-            settings.micKeepRunning = true
-            if (micJob?.isActive != true) {
-                startMicCapture(engine)
+            val stt = settings.sttModel
+            if (stt.isBuiltIn) {
+                if (!isBuiltInSttAvailable()) {
+                    stoppedWithError = true
+                    _status.value = "이 기기에서 폰 기본 음성인식을 사용할 수 없어요. Whisper 또는 SenseVoice를 선택해 주세요."
+                    if (!_mediaActive.value && !wantsMedia) {
+                        stopSelf()
+                        return START_NOT_STICKY
+                    }
+                } else {
+                    settings.micKeepRunning = true
+                    val pm = getSystemService(PowerManager::class.java)
+                    screenOffPaused = !(pm?.isInteractive ?: true) && !settings.keepCaptureScreenOff
+                    if (!builtInActive) {
+                        startBuiltInMicCapture(settings)
+                    }
+                }
+            } else {
+                if (!Models.ready(this, stt)) {
+                    stoppedWithError = true
+                    _status.value = "음성 모델(${stt.label})이 없습니다. 먼저 내려받으세요."
+                    if (!_mediaActive.value && !wantsMedia) {
+                        stopSelf()
+                        return START_NOT_STICKY
+                    }
+                } else {
+                    settings.micKeepRunning = true
+                    val pm = getSystemService(PowerManager::class.java)
+                    screenOffPaused = !(pm?.isInteractive ?: true) && !settings.keepCaptureScreenOff
+                    if (micJob?.isActive != true) {
+                        startOnnxMicCapture(SpeechEngine.get(this), settings)
+                    }
+                }
             }
         }
+
         if (wantsMedia) {
-            startPlaybackCapture(engine, projectionCode, projectionData)
+            val mediaModel = if (settings.sttModel.isBuiltIn) {
+                Models.bestInstalledOnnxModel(this)
+            } else {
+                settings.sttModel.takeIf { Models.ready(this, it) }
+            }
+            if (mediaModel == null) {
+                _status.value = "📺 폰 소리 수집을 하려면 Whisper 또는 SenseVoice 모델을 1개 이상 내려받으세요."
+                if (!_micActive.value) {
+                    stoppedWithError = true
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+            } else {
+                startPlaybackCapture(SpeechEngine.get(this), projectionCode, projectionData)
+            }
         }
 
+        syncWakeLock(settings)
         syncRunningState()
-        return if (_micActive.value) START_STICKY else START_NOT_STICKY
+        updateForegroundNotification()
+        return stickyReturnPolicy(settings)
+    }
+
+    private fun syncWakeLock(settings: Settings) {
+        if (_micActive.value && settings.keepCaptureScreenOff && !userPaused) {
+            acquireWakeLock()
+        } else {
+            releaseWakeLock()
+        }
     }
 
     private fun acquireWakeLock() {
@@ -178,22 +352,23 @@ class CaptureService : LifecycleService() {
         wakeLock = null
     }
 
-    private fun startMicCapture(engine: SpeechEngine) {
+    private fun startOnnxMicCapture(engine: SpeechEngine, settings: Settings) {
         stopMicCapture()
         _micActive.value = true
         _running.value = true
         _status.value = activeStatusText()
         micJob = lifecycleScope.launch(Dispatchers.IO) {
-            val route = acquirePreferredMicRoute(this@CaptureService, Settings(this@CaptureService).preferExternalMic)
-            _activeMicDevice.value = route.deviceLabel
+            val route = acquirePreferredMicRoute(this@CaptureService, settings.preferExternalMic)
+            val sourcePreset = settings.micSourcePreset
+            _activeMicDevice.value = "${route.deviceLabel} · ${sourcePreset.label.substringBefore(" (")}"
             try {
                 streamSpeechSegments(
-                    record = micRecord(route.preferredInput),
+                    record = micRecord(route.preferredInput, sourcePreset.androidSource),
                     engine = engine,
                     vadThreshold = 0.38f,
                     minSilenceDuration = 0.60f,
                     useNoiseSuppressor = false,
-                    isPaused = { studyMicPaused || userPaused },
+                    isPaused = { isMicPaused() },
                     onLevel = { _micLevel.value = it },
                     onRms = { _micRms.value = it },
                 ) { handleSegment(engine, it, fromMedia = false) }
@@ -216,15 +391,200 @@ class CaptureService : LifecycleService() {
         }
     }
 
+    private fun startBuiltInMicCapture(settings: Settings) {
+        stopMicCapture()
+        builtInActive = true
+        builtInErrorStreak = 0
+        _micActive.value = true
+        _running.value = true
+        val route = acquirePreferredMicRoute(this, settings.preferExternalMic)
+        builtInRoute = route
+        _activeMicDevice.value = "폰 기본 STT (${route.deviceLabel})"
+        _debugInfo.value = "📱 폰 기본 한국어 음성인식 대기 중…"
+        _status.value = activeStatusText()
+        if (!isMicPaused()) {
+            scheduleBuiltInListen(150L)
+        }
+    }
+
+    private fun buildSpeechIntent(): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ko-KR")
+        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
+        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
+        putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+    }
+
+    private fun ensureBuiltInRecognizer(): SpeechRecognizer? {
+        builtInRecognizer?.let { return it }
+        val sr = runCatching {
+            when {
+                SpeechRecognizer.isRecognitionAvailable(this) -> SpeechRecognizer.createSpeechRecognizer(this)
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    SpeechRecognizer.isOnDeviceRecognitionAvailable(this) ->
+                    SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+                else -> null
+            }
+        }.getOrNull() ?: return null
+        sr.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {
+                builtInErrorStreak = 0
+            }
+
+            override fun onBeginningOfSpeech() {}
+
+            override fun onRmsChanged(rmsdB: Float) {
+                if (!builtInActive || isMicPaused()) return
+                val norm = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+                _micLevel.value = norm
+                _micRms.value = norm * 0.12f
+            }
+
+            override fun onBufferReceived(buffer: ByteArray?) {}
+
+            override fun onEndOfSpeech() {
+                _micLevel.value = 0f
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                val partial = partialResults
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                    ?.trim()
+                if (!partial.isNullOrBlank()) {
+                    _debugInfo.value = "📱 실시간 인식: ${partial.take(40)}"
+                }
+            }
+
+            override fun onResults(results: Bundle?) {
+                builtInErrorStreak = 0
+                _micLevel.value = 0f
+                val text = results
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                    ?.trim()
+                if (!text.isNullOrBlank()) {
+                    _debugInfo.value = "📱 폰 기본 인식 완료 (${text.length}자)"
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        ingestWithSentenceSplit(
+                            newText = text,
+                            source = Source.ME,
+                            lang = "ko",
+                            fromMedia = false,
+                        )
+                    }
+                }
+                if (builtInActive && !isMicPaused()) {
+                    scheduleBuiltInListen(220L)
+                }
+            }
+
+            override fun onError(error: Int) {
+                _micLevel.value = 0f
+                if (!builtInActive) return
+                if (isMicPaused()) return
+                when (error) {
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                        _status.value = "마이크 권한이 필요합니다."
+                        stopMicCapture()
+                        updateForegroundOrStop()
+                    }
+                    SpeechRecognizer.ERROR_NO_MATCH,
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                        scheduleBuiltInListen(260L)
+                    }
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                        runCatching { builtInRecognizer?.cancel() }
+                        scheduleBuiltInListen(700L)
+                    }
+                    SpeechRecognizer.ERROR_AUDIO,
+                    SpeechRecognizer.ERROR_CLIENT -> {
+                        builtInErrorStreak++
+                        recreateBuiltInRecognizer()
+                        val backoff = (1000L * builtInErrorStreak.coerceAtMost(4))
+                        _debugInfo.value = "📱 기본 음성인식 재연결 중 (code=$error)"
+                        scheduleBuiltInListen(backoff)
+                    }
+                    else -> {
+                        builtInErrorStreak++
+                        val backoff = (1000L * builtInErrorStreak.coerceAtMost(5))
+                        _debugInfo.value = "📱 기본 음성인식 재시도 중 (code=$error)"
+                        scheduleBuiltInListen(backoff)
+                    }
+                }
+            }
+
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        builtInRecognizer = sr
+        return sr
+    }
+
+    private fun recreateBuiltInRecognizer() {
+        runCatching { builtInRecognizer?.destroy() }
+        builtInRecognizer = null
+    }
+
+    private fun pauseBuiltInRecognizer() {
+        builtInRestartRunnable?.let { mainHandler.removeCallbacks(it) }
+        builtInRestartRunnable = null
+        _micLevel.value = 0f
+        _micRms.value = 0f
+        runCatching { builtInRecognizer?.cancel() }
+    }
+
+    private fun scheduleBuiltInListen(delayMs: Long) {
+        builtInRestartRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            builtInRestartRunnable = null
+            if (!builtInActive || isMicPaused()) return@Runnable
+            val sr = ensureBuiltInRecognizer()
+            if (sr == null) {
+                _status.value = "폰 기본 음성인식을 초기화하지 못했어요."
+                stopMicCapture()
+                updateForegroundOrStop()
+                return@Runnable
+            }
+            runCatching {
+                sr.startListening(buildSpeechIntent())
+            }.onFailure {
+                recreateBuiltInRecognizer()
+                scheduleBuiltInListen(1500L)
+            }
+        }
+        builtInRestartRunnable = r
+        mainHandler.postDelayed(r, delayMs)
+    }
+
+    private fun stopBuiltInMicCapture() {
+        builtInActive = false
+        builtInRoute?.close()
+        builtInRoute = null
+        mainHandler.post {
+            builtInRestartRunnable?.let { mainHandler.removeCallbacks(it) }
+            builtInRestartRunnable = null
+            runCatching {
+                builtInRecognizer?.cancel()
+                builtInRecognizer?.destroy()
+            }
+            builtInRecognizer = null
+        }
+    }
+
     private fun stopMicCapture() {
         micJob?.cancel()
         micJob = null
+        stopBuiltInMicCapture()
         micFlushJob?.cancel()
         micFlushJob = null
         flushPendingAsync(fromMedia = false)
         _micActive.value = false
         _micLevel.value = 0f
         _micRms.value = 0f
+        _activeMicDevice.value = ""
     }
 
     private fun startPlaybackCapture(engine: SpeechEngine, projectionCode: Int, projectionData: Intent) {
@@ -334,8 +694,10 @@ class CaptureService : LifecycleService() {
     }
 
     private fun activeStatusText(): String = when {
+        screenOffPaused && _micActive.value -> "🌙 화면 꺼짐 · 마이크 일시중지 (배터리 절약)"
+        userPaused && _micActive.value -> "⏸ 상단 알림에서 일시중지됨"
         _micActive.value && _mediaActive.value -> "수집 중 (🎙 마이크 + 📺 폰 소리)"
-        _micActive.value -> "수집 중 (🎙 마이크만)"
+        _micActive.value -> if (builtInActive) "수집 중 (📱 폰 기본 음성인식)" else "수집 중 (🎙 마이크만)"
         _mediaActive.value -> "수집 중 (📺 폰 소리만)"
         else -> "중지됨"
     }
@@ -614,6 +976,8 @@ class CaptureService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        onStudyPauseChanged = null
+        runCatching { unregisterReceiver(screenReceiver) }
         stopMicCapture()
         stopPlaybackCapture()
         releaseWakeLock()
@@ -657,9 +1021,11 @@ class CaptureService : LifecycleService() {
         )
 
         val title = when {
+            screenOffPaused && withMic -> "EchoLingo 화면 꺼짐 일시중지"
             userPaused -> "EchoLingo 일시중지됨"
             withMic && withMedia -> "EchoLingo 수집 중 (마이크 + 폰 소리)"
             withMedia -> "EchoLingo 수집 중 (폰 소리)"
+            builtInActive -> "EchoLingo 수집 중 (폰 기본 음성인식)"
             else -> "EchoLingo 수집 중 (마이크)"
         }
         val body = lastCapturedLine?.let { "최근: $it" }
@@ -689,6 +1055,8 @@ class CaptureService : LifecycleService() {
         private const val EXTRA_DATA = "projection_data"
         private const val ACTION_START_MIC = "com.jacob.echolingo.START_MIC"
         private const val ACTION_STOP_MIC = "com.jacob.echolingo.STOP_MIC"
+        private const val ACTION_RESTART_MIC = "com.jacob.echolingo.RESTART_MIC"
+        private const val ACTION_SYNC_SCREEN_OFF = "com.jacob.echolingo.SYNC_SCREEN_OFF"
         private const val ACTION_START_MEDIA = "com.jacob.echolingo.START_MEDIA"
         private const val ACTION_STOP_MEDIA = "com.jacob.echolingo.STOP_MEDIA"
         private const val ACTION_TOGGLE_PAUSE = "com.jacob.echolingo.TOGGLE_PAUSE"
@@ -699,6 +1067,9 @@ class CaptureService : LifecycleService() {
 
         @Volatile
         private var studyMicPaused: Boolean = false
+
+        @Volatile
+        private var onStudyPauseChanged: ((Boolean) -> Unit)? = null
 
         private val _running = MutableStateFlow(false)
         private val _micActive = MutableStateFlow(false)
@@ -723,6 +1094,7 @@ class CaptureService : LifecycleService() {
         /** Temporarily pauses background mic capture while the learner speaks in Review/Talk screens. */
         fun setStudyMicPaused(paused: Boolean) {
             studyMicPaused = paused
+            onStudyPauseChanged?.invoke(paused)
         }
 
         fun startMic(context: Context) {
@@ -733,6 +1105,20 @@ class CaptureService : LifecycleService() {
         fun stopMic(context: Context) {
             if (!_running.value) return
             val intent = Intent(context, CaptureService::class.java).setAction(ACTION_STOP_MIC)
+            context.startService(intent)
+        }
+
+        /** Hot-restarts active mic capture when STT model, Bluetooth toggle, or mic audio source changes. */
+        fun restartMicIfActive(context: Context) {
+            if (!_running.value || !_micActive.value) return
+            val intent = Intent(context, CaptureService::class.java).setAction(ACTION_RESTART_MIC)
+            context.startService(intent)
+        }
+
+        /** Applies updated screen-off capture policy (WakeLock + screen-off pause) immediately. */
+        fun syncScreenOffPolicy(context: Context) {
+            if (!_running.value) return
+            val intent = Intent(context, CaptureService::class.java).setAction(ACTION_SYNC_SCREEN_OFF)
             context.startService(intent)
         }
 
