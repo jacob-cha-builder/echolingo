@@ -177,11 +177,23 @@ interface UtteranceDao {
     @Query("SELECT * FROM utterances ORDER BY createdAt DESC LIMIT :limit")
     suspend fun recentOnce(limit: Int = 50): List<Utterance>
 
+    @Query("SELECT COUNT(*) FROM utterances")
+    fun totalCount(): Flow<Int>
+
+    @Query("UPDATE utterances SET text = :text WHERE id = :id")
+    suspend fun updateText(id: Long, text: String)
+
     @Query("DELETE FROM utterances WHERE id = :id")
     suspend fun delete(id: Long)
 
     @Query("DELETE FROM utterances WHERE id IN (:ids)")
     suspend fun deleteByIds(ids: List<Long>)
+
+    @Query("DELETE FROM utterances WHERE processed = 0")
+    suspend fun deleteAllUnprocessed(): Int
+
+    @Query("DELETE FROM utterances")
+    suspend fun deleteAll(): Int
 }
 
 @Dao

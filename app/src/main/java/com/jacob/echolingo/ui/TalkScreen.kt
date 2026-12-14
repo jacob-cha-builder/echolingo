@@ -11,7 +11,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -52,7 +54,7 @@ class TalkState {
 fun TalkScreen(db: AppDatabase, coach: Coach, speak: (String) -> Unit, state: TalkState) {
     val scope = rememberCoroutineScope()
     val busyStatus by LocalLlmEngine.busyStatus.collectAsStateWithLifecycle()
-    val listen = rememberSpeechInput { state.answer = it; state.feedback = null }
+    val speechInput = rememberSpeechInputController(language = "en-US") { state.answer = it; state.feedback = null }
 
     fun loadTopic(forceAi: Boolean = false) = scope.launch {
         state.loadingTopic = true
@@ -150,9 +152,16 @@ fun TalkScreen(db: AppDatabase, coach: Coach, speak: (String) -> Unit, state: Ta
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Button(onClick = listen) { Text("🎤 답하기") }
+                if (speechInput.listening) {
+                    Button(
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                        onClick = { speechInput.stop() },
+                    ) { Text("■ 답하기 완료") }
+                } else {
+                    Button(onClick = { speechInput.start() }) { Text("🎤 답하기") }
+                }
                 val spoken = state.answer
-                if (spoken != null) {
+                if (spoken != null && !speechInput.listening) {
                     OutlinedButton(enabled = !state.loadingEval && !state.loadingTopic, onClick = {
                         scope.launch {
                             state.loadingEval = true
@@ -175,6 +184,21 @@ fun TalkScreen(db: AppDatabase, coach: Coach, speak: (String) -> Unit, state: Ta
                         }
                     }
                 }
+            }
+            if (speechInput.listening) {
+                Text(
+                    if (speechInput.partialText.isNotBlank()) {
+                        "🎙 듣는 중: ${speechInput.partialText}"
+                    } else {
+                        "🎙 영어로 길게 답해 보세요… (말이 끝나면 자동 입력)"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                LinearProgressIndicator(progress = { speechInput.level }, modifier = Modifier.fillMaxWidth())
+            }
+            speechInput.error?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
             state.answer?.let { Text("내 답: $it", style = MaterialTheme.typography.bodyLarge) }
             state.feedback?.let { InfoCard(it) }

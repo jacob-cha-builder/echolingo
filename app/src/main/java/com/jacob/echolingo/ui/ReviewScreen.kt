@@ -416,7 +416,7 @@ private fun ReviewCard(
         }
     }
 
-    val listen = rememberSpeechInput { spoken ->
+    val speechInput = rememberSpeechInputController(language = "en-US") { spoken ->
         answer = spoken
         quickCheck = UtteranceFilter.quickCheckAnswer(pattern.template, example.en, spoken)
         revealed = true
@@ -441,8 +441,33 @@ private fun ReviewCard(
             TextButton(onClick = { showHint = true }) { Text("패턴 힌트 보기") }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = listen) { Text("🎤 말하기") }
+            if (speechInput.listening) {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    onClick = { speechInput.stop() },
+                ) { Text("■ 말하기 완료") }
+            } else {
+                Button(
+                    enabled = !recordingPron,
+                    onClick = { speechInput.start() },
+                ) { Text("🎤 말하기") }
+            }
             OutlinedButton(onClick = { revealed = true }) { Text("정답 보기") }
+        }
+        if (speechInput.listening) {
+            Text(
+                if (speechInput.partialText.isNotBlank()) {
+                    "🎙 듣는 중: ${speechInput.partialText}"
+                } else {
+                    "🎙 영어로 말해 보세요… (말이 끝나면 자동 입력)"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            LinearProgressIndicator(progress = { speechInput.level }, modifier = Modifier.fillMaxWidth())
+        }
+        speechInput.error?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         }
         answer?.let { Text("내 답: $it", style = MaterialTheme.typography.bodyLarge) }
         quickCheck?.let { InfoCard(it.summary) }

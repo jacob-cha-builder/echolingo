@@ -21,11 +21,11 @@
 
 | 항목 | 현재 값 |
 |---|---|
-| **최신 배포 버전** | **`v0.7.1`** (`versionCode = 19`) |
+| **최신 배포 버전** | **`v0.7.2`** (`versionCode = 20`) |
 | **GitHub 앱 레포 (공개)** | `https://github.com/jacob-cha-builder/echolingo` (`main` 브랜치) |
 | **평가 로그 레포 (비공개)** | `https://github.com/jacob-cha-builder/echolingo-logs` (**PRIVATE** — 개인 발화·패턴 로그 전용) |
 | **패키지 / SDK** | `com.jacob.echolingo` · `minSdk 29` · `targetSdk 36` · `compileSdk 37` · `arm64-v8a` |
-| **APK 크기 / 차분 패치** | 전체 APK **~36.7 MB** / `.elpatch` 차분 패치 **~0.50 MB** (`v0.7.0 → v0.7.1`) |
+| **APK 크기 / 차분 패치** | 전체 APK **~36.8 MB** / `.elpatch` 차분 패치 **~0.62 MB** (`v0.7.1 → v0.7.2`) |
 | **기본 마이크 STT** | `📱 폰 기본 음성인식 (ANDROID_BUILTIN)` — 구글/삼성 내장 멀티마이크 STT (0MB) |
 | **기본 폰 소리(유튜브) STT** | 설치된 온디바이스 ONNX 모델 중 최상위 자동 선택 (`Whisper Turbo` → `Whisper Small` → `SenseVoice` → `Qwen3-ASR` → `Zipformer`) |
 | **기본 로컬 LLM** | `Qwen3 4B` (`qwen3_4b_mixed_int4.litertlm`, ~2.5GB) — LiteRT-LM 100% 온디바이스 |

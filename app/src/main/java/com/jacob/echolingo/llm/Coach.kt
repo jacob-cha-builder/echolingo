@@ -40,6 +40,46 @@ class Coach(private val context: Context, private val settings: Settings) {
     )
 
     /**
+     * Phase 1 (Korean-first cleaning): Reconstructs noisy STT Korean into 1 clean, natural Korean
+     * sentence before any English translation runs, or returns null if the transcript is garbage.
+     */
+    suspend fun cleanKoreanSentence(rawKo: String): String? {
+        val surface = UtteranceFilter.cleanKoreanSurface(rawKo)
+        val units = splitIntoShortSentences(surface, maxLen = 75)
+            .filter { UtteranceFilter.isMeaningful(it) }
+        val target = units.maxByOrNull { it.length } ?: return null
+        return repairKoreanUtterance(target)
+    }
+
+    /**
+     * Phase 2 + 3: Extracts natural American English 1-blank pattern + 2 examples from an
+     * already-cleaned Korean sentence, followed by Native-US proofreading and strict deterministic gating.
+     */
+    suspend fun extractPatternsFromCleanKorean(
+        cleanKo: String,
+        existingPatterns: List<Pattern>,
+        repeatCount: Int = 1,
+    ): ExtractionOutcome {
+        if (!UtteranceFilter.isCleanKorean(cleanKo)) return ExtractionOutcome()
+
+        val matchedByKo = existingPatterns.maxByOrNull {
+            UtteranceFilter.koreanSimilarity(cleanKo, it.originKo)
+        }
+        if (matchedByKo != null && UtteranceFilter.koreanSimilarity(cleanKo, matchedByKo.originKo) >= 0.62f) {
+            return ExtractionOutcome(boostedPatternIds = listOf(matchedByKo.id))
+        }
+
+        val knownTemplates = existingPatterns.mapTo(ArrayList()) { it.template }
+        val now = System.currentTimeMillis()
+        return when (val result = extractOneValidated(cleanKo, existingPatterns, knownTemplates, repeatCount, now)) {
+            is SingleResult.ParseFailed -> ExtractionOutcome(hadParseFailure = true)
+            is SingleResult.Skipped -> ExtractionOutcome()
+            is SingleResult.BoostExisting -> ExtractionOutcome(boostedPatternIds = listOf(result.patternId))
+            is SingleResult.Created -> ExtractionOutcome(newPatterns = listOf(result.pattern))
+        }
+    }
+
+    /**
      * 3-Stage Native American Quality Pipeline for 2B-4B on-device models:
      * Stage 1: Reconstruct noisy Korean STT into 1 clean, natural Korean sentence (or drop nonsense).
      * Stage 2: Translate & extract ONE 1-blank everyday American spoken pattern + 2 short examples.
@@ -50,64 +90,18 @@ class Coach(private val context: Context, private val settings: Settings) {
         existingPatterns: List<Pattern>,
         repeatCount: Int = 1,
     ): ExtractionOutcome {
-        val units = preprocessUtterances(listOf(utterance), maxLen = 75)
-        if (units.isEmpty()) return ExtractionOutcome()
-
-        // Fast-path: if raw Korean closely matches an existing pattern's origin, boost frequency in 0ms.
-        val matchedByKo = existingPatterns.maxByOrNull {
-            UtteranceFilter.koreanSimilarity(utterance.text, it.originKo)
-        }
-        if (matchedByKo != null && UtteranceFilter.koreanSimilarity(utterance.text, matchedByKo.originKo) >= 0.62f) {
-            return ExtractionOutcome(boostedPatternIds = listOf(matchedByKo.id))
-        }
-
-        val knownTemplates = existingPatterns.mapTo(ArrayList()) { it.template }
-        val newPatterns = ArrayList<Pattern>()
-        val boostedIds = ArrayList<Long>()
-        val now = System.currentTimeMillis()
-        var anyFailure = false
-
-        // Cap at 2 sentence units per cluster so 3-stage quality stays fast and focused.
-        for (unit in units.take(2)) {
-            // Stage 1: Repair noisy Korean STT into a clean, natural Korean sentence (or drop gibberish).
-            val repairedKo = repairKoreanUtterance(unit.text) ?: continue
-
-            // Re-check similarity against existing patterns using the CLEAN repaired Korean!
-            val matchedRepaired = existingPatterns.maxByOrNull {
-                UtteranceFilter.koreanSimilarity(repairedKo, it.originKo)
-            }
-            if (matchedRepaired != null && UtteranceFilter.koreanSimilarity(repairedKo, matchedRepaired.originKo) >= 0.62f) {
-                boostedIds.add(matchedRepaired.id)
-                continue
-            }
-
-            // Stage 2 + Stage 3: Extract natural American English + Native US Proofread + Strict Gate.
-            val result = extractOneValidated(repairedKo, existingPatterns, knownTemplates, repeatCount, now)
-            when (result) {
-                is SingleResult.ParseFailed -> anyFailure = true
-                is SingleResult.Skipped -> Unit
-                is SingleResult.BoostExisting -> boostedIds.add(result.patternId)
-                is SingleResult.Created -> {
-                    knownTemplates.add(result.pattern.template)
-                    newPatterns.add(result.pattern)
-                }
-            }
-        }
-        return ExtractionOutcome(
-            newPatterns = newPatterns,
-            boostedPatternIds = boostedIds.distinct(),
-            hadParseFailure = anyFailure && newPatterns.isEmpty() && boostedIds.isEmpty(),
-        )
+        val cleanKo = cleanKoreanSentence(utterance.text) ?: return ExtractionOutcome()
+        return extractPatternsFromCleanKorean(cleanKo, existingPatterns, repeatCount)
     }
 
-    /** Stage 1: Turns typo-ridden phone-mic Korean STT into 1 clean Korean sentence, or returns null if nonsense. */
+    /** Stage 1: Turns typo-ridden phone-mic/media Korean STT into 1 clean Korean sentence, or returns null if nonsense. */
     private suspend fun repairKoreanUtterance(rawKo: String): String? {
         val raw = runCatching {
             complete(
                 system = REPAIR_KO_SYSTEM,
                 user = "Raw STT Korean: $rawKo",
                 json = true,
-                maxOutputTokens = 110,
+                maxOutputTokens = 120,
             )
         }.getOrNull() ?: return null
 
@@ -117,7 +111,7 @@ class Coach(private val context: Context, private val settings: Settings) {
             .replace(SOURCE_TAG_PREFIX_REGEX, "")
             .replace(Regex("\\s+"), " ")
             .trim()
-        if (!UtteranceFilter.isMeaningful(fixed)) return null
+        if (!UtteranceFilter.isCleanKorean(fixed)) return null
         return fixed
     }
 
@@ -523,19 +517,28 @@ class Coach(private val context: Context, private val settings: Settings) {
         }
 
         private val REPAIR_KO_SYSTEM = """
-            You are a Korean speech-to-text restoration specialist.
-            The user gives a raw Korean transcript captured from a noisy phone mic.
-            Your ONLY job:
-            1. If you can clearly tell what the speaker meant despite phonetic typos/spacing errors, rewrite it as ONE clean, natural, everyday Korean sentence ("fixed_ko").
-            2. If the transcript is too garbled, incomplete, or nonsensical to be 90% sure of its meaning, respond ONLY: {"ok":false}
-            Never invent unrelated meanings.
+            You are a strict Korean speech-to-text cleaning and restoration specialist.
+            The user gives ONE raw Korean transcript captured from a phone mic or YouTube audio.
+            Your ONLY job BEFORE English translation:
+            1. Fix phonetic STT typos, orphan Hangul jamo splits (e.g. "ㅅ시간장" -> "씨간장"), slurred endings (e.g. "마랄말이에요" -> "말란 말이에요"), spacing, and stammering/fillers into ONE clean, grammatical, natural everyday Korean sentence ("fixed_ko").
+            2. Output {"ok":false} if:
+               - It is too garbled, cut off mid-thought, or nonsensical to be 90% sure of what was meant
+               - It is just random proper nouns, channel/video announcements, singing lyrics, or filler chatter with no useful conversational idea
+               - You would have to guess or invent a meaning
+            Never leave stray jamo (ㄱ-ㅎ, ㅏ-ㅣ) or broken spelling in fixed_ko.
 
             Examples:
             Input: "아 근대 오느르 좀 비곤하내 일찍 가야겟다"
-            Output: {"ok":true,"fixed_ko":"아 근데 오늘 좀 피곤하네, 일찍 들어가야겠다."}
+            Output: {"ok":true,"fixed_ko":"오늘 좀 피곤하네, 일찍 들어가야겠다."}
+            Input: "부르지 마랄말이에요"
+            Output: {"ok":true,"fixed_ko":"부르지 말란 말이에요."}
+            Input: "ㅅ시간장 사치부려볼까"
+            Output: {"ok":true,"fixed_ko":"씨간장으로 사치 좀 부려볼까?"}
             Input: "비행기 표를 미히 예매해 둘걸 그래써"
             Output: {"ok":true,"fixed_ko":"비행기 표를 미리 예매해 둘걸 그랬어."}
             Input: "어 가나 다 마 뭐시깽이"
+            Output: {"ok":false}
+            Input: "그거 어제 그 아니 뭐였지"
             Output: {"ok":false}
 
             Output raw JSON only: {"ok":true,"fixed_ko":"..."} or {"ok":false}

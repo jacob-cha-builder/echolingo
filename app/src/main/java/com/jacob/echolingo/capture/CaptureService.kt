@@ -49,9 +49,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.tanh
 
@@ -90,6 +92,7 @@ class CaptureService : LifecycleService() {
     private var builtInRoute: MicRouteHandle? = null
     private var builtInActive: Boolean = false
     private var builtInErrorStreak: Int = 0
+    private var builtInLastPartial: String = ""
     private var builtInRestartRunnable: Runnable? = null
 
     private val screenReceiver = object : BroadcastReceiver() {
@@ -102,7 +105,7 @@ class CaptureService : LifecycleService() {
                         screenOffPaused = true
                         releaseWakeLock()
                         if (builtInActive) {
-                            pauseBuiltInRecognizer()
+                            pauseBuiltInRecognizer(releaseHard = true)
                         }
                         if (_micActive.value) {
                             _micLevel.value = 0f
@@ -137,10 +140,19 @@ class CaptureService : LifecycleService() {
         }
         ContextCompat.registerReceiver(this, screenReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         onStudyPauseChanged = { paused ->
-            mainHandler.post {
+            val apply = {
                 if (builtInActive) {
-                    if (paused) pauseBuiltInRecognizer() else if (!isMicPaused()) scheduleBuiltInListen(250L)
+                    if (paused) {
+                        pauseBuiltInRecognizer(releaseHard = true)
+                    } else if (!isMicPaused()) {
+                        scheduleBuiltInListen(320L)
+                    }
                 }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                apply()
+            } else {
+                mainHandler.post(apply)
             }
         }
     }
@@ -363,12 +375,13 @@ class CaptureService : LifecycleService() {
             _activeMicDevice.value = "${route.deviceLabel} · ${sourcePreset.label.substringBefore(" (")}"
             try {
                 streamSpeechSegments(
-                    record = micRecord(route.preferredInput, sourcePreset.androidSource),
+                    openRecord = { micRecord(route.preferredInput, sourcePreset.androidSource) },
                     engine = engine,
                     vadThreshold = 0.38f,
                     minSilenceDuration = 0.60f,
                     useNoiseSuppressor = false,
                     isPaused = { isMicPaused() },
+                    onHardwareHeld = { _micHardwareHeld.value = it },
                     onLevel = { _micLevel.value = it },
                     onRms = { _micRms.value = it },
                 ) { handleSegment(engine, it, fromMedia = false) }
@@ -411,6 +424,7 @@ class CaptureService : LifecycleService() {
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
         putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ko-KR")
+        putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, true)
         putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
         putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
@@ -432,6 +446,7 @@ class CaptureService : LifecycleService() {
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
                 builtInErrorStreak = 0
+                builtInLastPartial = ""
             }
 
             override fun onBeginningOfSpeech() {}
@@ -455,6 +470,7 @@ class CaptureService : LifecycleService() {
                     ?.firstOrNull()
                     ?.trim()
                 if (!partial.isNullOrBlank()) {
+                    builtInLastPartial = partial
                     _debugInfo.value = "📱 실시간 인식: ${partial.take(40)}"
                 }
             }
@@ -466,7 +482,10 @@ class CaptureService : LifecycleService() {
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
                     ?.trim()
-                if (!text.isNullOrBlank()) {
+                    .orEmpty()
+                    .ifBlank { builtInLastPartial }
+                builtInLastPartial = ""
+                if (text.isNotBlank()) {
                     _debugInfo.value = "📱 폰 기본 인식 완료 (${text.length}자)"
                     lifecycleScope.launch(Dispatchers.IO) {
                         ingestWithSentenceSplit(
@@ -484,8 +503,23 @@ class CaptureService : LifecycleService() {
 
             override fun onError(error: Int) {
                 _micLevel.value = 0f
+                val rescued = builtInLastPartial.trim()
+                builtInLastPartial = ""
                 if (!builtInActive) return
                 if (isMicPaused()) return
+                if (rescued.length >= 6 &&
+                    (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+                ) {
+                    _debugInfo.value = "📱 폰 기본 인식 저장 (${rescued.length}자)"
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        ingestWithSentenceSplit(
+                            newText = rescued,
+                            source = Source.ME,
+                            lang = "ko",
+                            fromMedia = false,
+                        )
+                    }
+                }
                 when (error) {
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
                         _status.value = "마이크 권한이 필요합니다."
@@ -497,7 +531,7 @@ class CaptureService : LifecycleService() {
                         scheduleBuiltInListen(260L)
                     }
                     SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
-                        runCatching { builtInRecognizer?.cancel() }
+                        recreateBuiltInRecognizer()
                         scheduleBuiltInListen(700L)
                     }
                     SpeechRecognizer.ERROR_AUDIO,
@@ -505,13 +539,13 @@ class CaptureService : LifecycleService() {
                         builtInErrorStreak++
                         recreateBuiltInRecognizer()
                         val backoff = (1000L * builtInErrorStreak.coerceAtMost(4))
-                        _debugInfo.value = "📱 기본 음성인식 재연결 중 (code=$error)"
+                        _debugInfo.value = "📱 기본 음성인식 재연결 중…"
                         scheduleBuiltInListen(backoff)
                     }
                     else -> {
                         builtInErrorStreak++
                         val backoff = (1000L * builtInErrorStreak.coerceAtMost(5))
-                        _debugInfo.value = "📱 기본 음성인식 재시도 중 (code=$error)"
+                        _debugInfo.value = "📱 기본 음성인식 대기 중 (code=$error)"
                         scheduleBuiltInListen(backoff)
                     }
                 }
@@ -524,16 +558,30 @@ class CaptureService : LifecycleService() {
     }
 
     private fun recreateBuiltInRecognizer() {
+        runCatching { builtInRecognizer?.cancel() }
         runCatching { builtInRecognizer?.destroy() }
         builtInRecognizer = null
+        _micHardwareHeld.value = false
     }
 
-    private fun pauseBuiltInRecognizer() {
+    private fun pauseBuiltInRecognizer(releaseHard: Boolean = false) {
         builtInRestartRunnable?.let { mainHandler.removeCallbacks(it) }
         builtInRestartRunnable = null
+        builtInLastPartial = ""
         _micLevel.value = 0f
         _micRms.value = 0f
-        runCatching { builtInRecognizer?.cancel() }
+        if (releaseHard) {
+            runCatching {
+                builtInRecognizer?.cancel()
+                builtInRecognizer?.destroy()
+            }
+            builtInRecognizer = null
+            builtInRoute?.close()
+            builtInRoute = null
+        } else {
+            runCatching { builtInRecognizer?.cancel() }
+        }
+        _micHardwareHeld.value = false
     }
 
     private fun scheduleBuiltInListen(delayMs: Long) {
@@ -541,6 +589,11 @@ class CaptureService : LifecycleService() {
         val r = Runnable {
             builtInRestartRunnable = null
             if (!builtInActive || isMicPaused()) return@Runnable
+            if (builtInRoute == null) {
+                val route = acquirePreferredMicRoute(this, Settings(this).preferExternalMic)
+                builtInRoute = route
+                _activeMicDevice.value = "폰 기본 STT (${route.deviceLabel})"
+            }
             val sr = ensureBuiltInRecognizer()
             if (sr == null) {
                 _status.value = "폰 기본 음성인식을 초기화하지 못했어요."
@@ -548,6 +601,7 @@ class CaptureService : LifecycleService() {
                 updateForegroundOrStop()
                 return@Runnable
             }
+            _micHardwareHeld.value = true
             runCatching {
                 sr.startListening(buildSpeechIntent())
             }.onFailure {
@@ -561,9 +615,11 @@ class CaptureService : LifecycleService() {
 
     private fun stopBuiltInMicCapture() {
         builtInActive = false
+        builtInLastPartial = ""
         builtInRoute?.close()
         builtInRoute = null
-        mainHandler.post {
+        _micHardwareHeld.value = false
+        val stopOnMain = {
             builtInRestartRunnable?.let { mainHandler.removeCallbacks(it) }
             builtInRestartRunnable = null
             runCatching {
@@ -571,6 +627,11 @@ class CaptureService : LifecycleService() {
                 builtInRecognizer?.destroy()
             }
             builtInRecognizer = null
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            stopOnMain()
+        } else {
+            mainHandler.post(stopOnMain)
         }
     }
 
@@ -624,7 +685,7 @@ class CaptureService : LifecycleService() {
         playbackJob = lifecycleScope.launch(Dispatchers.IO) {
             try {
                 streamSpeechSegments(
-                    record = playbackRecord(mp),
+                    openRecord = { playbackRecord(mp) },
                     engine = engine,
                     vadThreshold = 0.40f,
                     minSilenceDuration = 0.65f,
@@ -1071,6 +1132,7 @@ class CaptureService : LifecycleService() {
         @Volatile
         private var onStudyPauseChanged: ((Boolean) -> Unit)? = null
 
+        private val _micHardwareHeld = MutableStateFlow(false)
         private val _running = MutableStateFlow(false)
         private val _micActive = MutableStateFlow(false)
         private val _mediaActive = MutableStateFlow(false)
@@ -1095,6 +1157,25 @@ class CaptureService : LifecycleService() {
         fun setStudyMicPaused(paused: Boolean) {
             studyMicPaused = paused
             onStudyPauseChanged?.invoke(paused)
+        }
+
+        /**
+         * Pauses background mic capture and suspends until AudioRecord / SpeechRecognizer has truly
+         * released hardware microphone access so in-app speaking tests never suffer mic contention.
+         */
+        suspend fun pauseMicForStudyAndWait(timeoutMs: Long = 900L) {
+            val wasActive = _micActive.value || _micHardwareHeld.value
+            setStudyMicPaused(true)
+            if (wasActive) {
+                withTimeoutOrNull(timeoutMs) {
+                    _micHardwareHeld.first { !it }
+                }
+                delay(180L)
+            }
+        }
+
+        fun resumeMicFromStudy() {
+            setStudyMicPaused(false)
         }
 
         fun startMic(context: Context) {

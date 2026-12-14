@@ -121,6 +121,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
     val updateState by AppUpdater.state.collectAsStateWithLifecycle()
     val enrollState by VoiceEnrollment.state.collectAsStateWithLifecycle()
     val pending by db.utterances().unprocessedCount().collectAsStateWithLifecycle(0)
+    val totalUtterances by db.utterances().totalCount().collectAsStateWithLifecycle(0)
     val recent by db.utterances().recent().collectAsStateWithLifecycle(emptyList())
     val nowWork by WorkManager.getInstance(context)
         .getWorkInfosForUniqueWorkFlow(PatternWorker.NOW_WORK)
@@ -179,6 +180,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
 
     val versionName = remember { AppUpdater.currentVersion(context) }
     var showPatchNotes by remember { mutableStateOf(false) }
+    var showClearUtterancesDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         AppUpdater.checkIfNeeded(context)
@@ -285,6 +287,53 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
             onDismiss = {
                 if (versionName.isNotBlank()) settings.lastSeenVersion = versionName
                 showPatchNotes = false
+            },
+        )
+    }
+
+    if (showClearUtterancesDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearUtterancesDialog = false },
+            title = { Text("수집된 한국어 문장 정리") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "현재 저장된 한국어 문장 총 ${totalUtterances}개 (패턴화 대기 ${pending}개)를 삭제할까요?\n이미 만들어진 영어 패턴은 그대로 유지됩니다.",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    if (pending in 1 until totalUtterances) {
+                        OutlinedButton(
+                            onClick = {
+                                showClearUtterancesDialog = false
+                                scope.launch {
+                                    val removed = db.utterances().deleteAllUnprocessed()
+                                    message = "패턴화 대기 문장 ${removed}개를 삭제했어요."
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("대기 문장만 비우기 (${pending}개)")
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearUtterancesDialog = false
+                        scope.launch {
+                            val removed = db.utterances().deleteAll()
+                            message = "수집된 한국어 문장 ${removed}개를 모두 비웠어요."
+                        }
+                    },
+                ) {
+                    Text("전체 싹 비우기 (${totalUtterances}개)")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearUtterancesDialog = false }) {
+                    Text("취소")
+                }
             },
         )
     }
@@ -565,7 +614,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                 modifier = Modifier.fillMaxWidth(),
                             )
                             Text(
-                                "진행 ${patternProgress.done}/${patternProgress.total} · 새 패턴 ${patternProgress.added}개 · 반복 강화 ${patternProgress.boosted}개",
+                                "진행 ${patternProgress.done}/${patternProgress.total} · 한국어 정제 ${patternProgress.cleanedKo} · 잡음 삭제 ${patternProgress.cleanedNoise} · 새 패턴 ${patternProgress.added} · 반복 강화 ${patternProgress.boosted}",
                                 style = MaterialTheme.typography.labelSmall,
                             )
                         } else {
@@ -578,10 +627,12 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                     val added = info.outputData.getInt(PatternWorker.KEY_ADDED, 0)
                                     val boosted = info.outputData.getInt(PatternWorker.KEY_BOOSTED, 0)
                                     val cleaned = info.outputData.getInt(PatternWorker.KEY_CLEANED, 0)
+                                    val cleanedKo = info.outputData.getInt(PatternWorker.KEY_CLEANED_KO, 0)
                                     buildString {
                                         append("완료: 새 패턴 ${added}개")
-                                        if (boosted > 0) append(" · 자주 쓰는 패턴 강화 ${boosted}개")
-                                        if (cleaned > 0) append(" · 잡음 ${cleaned}개 정리")
+                                        if (cleanedKo > 0) append(" · 한국어 클리닝 ${cleanedKo}개")
+                                        if (boosted > 0) append(" · 반복 강화 ${boosted}개")
+                                        if (cleaned > 0) append(" · 잡음 ${cleaned}개 삭제")
                                     }
                                 }
                                 WorkInfo.State.FAILED -> "실패: ${info.outputData.getString(PatternWorker.KEY_ERROR)}"
@@ -602,9 +653,19 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("최근 수집한 문장 (${recent.size}개)", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    if (totalUtterances > recent.size) "최근 수집한 문장 (전체 ${totalUtterances}개)" else "최근 수집한 문장 (${totalUtterances}개)",
+                    style = MaterialTheme.typography.titleMedium,
+                )
                 if (patternRunning) {
                     Text("🔒 패턴화 중 삭제 잠금", style = MaterialTheme.typography.labelSmall)
+                } else if (totalUtterances > 0) {
+                    TextButton(
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        onClick = { showClearUtterancesDialog = true },
+                    ) {
+                        Text("🗑️ 전체 삭제")
+                    }
                 }
             }
             Spacer(Modifier.padding(top = 6.dp))

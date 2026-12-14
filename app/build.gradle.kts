@@ -13,8 +13,8 @@ android {
         // 29: AudioPlaybackCapture (capturing other apps' audio) requires Android 10.
         minSdk = 29
         targetSdk = 36
-        versionCode = 19
-        versionName = "0.7.1"
+        versionCode = 20
+        versionName = "0.7.2"
         ndk {
             abiFilters += "arm64-v8a"
         }

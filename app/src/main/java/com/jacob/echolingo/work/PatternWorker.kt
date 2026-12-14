@@ -39,6 +39,12 @@ data class PatternProgress(
     val added: Int = 0,
     val boosted: Int = 0,
     val cleanedNoise: Int = 0,
+    val cleanedKo: Int = 0,
+)
+
+private data class CleanedCluster(
+    val cluster: UtteranceFilter.UtteranceCluster,
+    val cleanKo: String,
 )
 
 class PatternWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
@@ -68,44 +74,96 @@ class PatternWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         var added = 0
         var boosted = 0
         var cleanedNoise = 0
+        var cleanedKo = 0
         val deadline = System.currentTimeMillis() + MAX_RUN_MS
 
         try {
             runLock.withLock {
-                _progress.value = PatternProgress(running = true, stage = "쓸모없는 짧은 문장 정리 중…")
+                _progress.value = PatternProgress(running = true, stage = "1단계 · 잡음 문장 1차 정리 중…")
 
-                // 1) Purge meaningless/short filler utterances before spending any LLM compute.
+                // 1A) Purge deterministic meaningless/garbled utterances before spending any LLM compute.
                 cleanedNoise = purgeNoiseLocked(db)
 
-                // 2) Check total pending count BEFORE clustering.
+                // 1B) Check total pending count BEFORE clustering.
                 val pending = db.utterances().unprocessed(limit = 60, includeMedia = includeMedia)
                 if (pending.size < minBatch) {
                     DailyDeckManager.loadOrCreateToday(db)
-                    return Result.success(workDataOf(KEY_ADDED to 0, KEY_BOOSTED to 0, KEY_CLEANED to cleanedNoise))
+                    return Result.success(
+                        workDataOf(
+                            KEY_ADDED to 0,
+                            KEY_BOOSTED to 0,
+                            KEY_CLEANED to cleanedNoise,
+                            KEY_CLEANED_KO to 0,
+                        ),
+                    )
                 }
 
-                // 3) Cluster repeated utterances so frequently spoken ideas come FIRST!
+                // 1C) Cluster repeated utterances so frequently spoken ideas come FIRST!
                 val clusters = UtteranceFilter.clusterByRepetition(pending).take(MAX_CLUSTERS_PER_RUN)
                 val coach = Coach(applicationContext, settings)
-                var done = 0
 
+                // Phase 1: Clean ALL Korean sentences first, update DB with clean Korean, and drop garbage!
+                val cleanedTargets = ArrayList<CleanedCluster>(clusters.size)
+                var cleanDone = 0
                 for (cluster in clusters) {
                     if (System.currentTimeMillis() >= deadline) break
                     val repeatTag = if (cluster.repeatCount > 1) " (반복 ×${cluster.repeatCount})" else ""
                     _progress.value = PatternProgress(
                         running = true,
-                        stage = "패턴 추출 중 (${done + 1}/${clusters.size})$repeatTag",
-                        done = done,
-                        total = clusters.size,
+                        stage = "1단계 · 한국어 문장 클리닝 (${cleanDone + 1}/${clusters.size})$repeatTag",
+                        done = cleanDone,
+                        total = clusters.size * 2,
                         added = added,
                         boosted = boosted,
                         cleanedNoise = cleanedNoise,
+                        cleanedKo = cleanedKo,
+                    )
+                    val memberIds = cluster.members.map { it.id }
+                    try {
+                        val cleanKo = coach.cleanKoreanSentence(cluster.representative.text)
+                        if (cleanKo == null) {
+                            // Unsalvageable garbled Korean -> delete from DB so it never pollutes English extraction!
+                            db.utterances().deleteByIds(memberIds)
+                            cleanedNoise += memberIds.size
+                        } else {
+                            if (cleanKo != cluster.representative.text) {
+                                db.utterances().updateText(cluster.representative.id, cleanKo)
+                            }
+                            cleanedKo++
+                            cleanedTargets.add(CleanedCluster(cluster, cleanKo))
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: IllegalStateException) {
+                        throw e
+                    } catch (_: Exception) {
+                        db.utterances().incrementAttempts(memberIds)
+                    }
+                    cleanDone++
+                }
+
+                // Phase 2: Extract natural everyday US English patterns ONLY from verified clean Korean!
+                val totalSteps = cleanDone + cleanedTargets.size
+                var extractDone = 0
+                for (target in cleanedTargets) {
+                    if (System.currentTimeMillis() >= deadline) break
+                    val cluster = target.cluster
+                    val repeatTag = if (cluster.repeatCount > 1) " (반복 ×${cluster.repeatCount})" else ""
+                    _progress.value = PatternProgress(
+                        running = true,
+                        stage = "2단계 · 미국식 영어 패턴 추출 (${extractDone + 1}/${cleanedTargets.size})$repeatTag",
+                        done = cleanDone + extractDone,
+                        total = totalSteps,
+                        added = added,
+                        boosted = boosted,
+                        cleanedNoise = cleanedNoise,
+                        cleanedKo = cleanedKo,
                     )
                     val existingPatterns = db.patterns().allOnce()
                     val memberIds = cluster.members.map { it.id }
                     try {
-                        val outcome = coach.extractPatternsForCluster(
-                            utterance = cluster.representative,
+                        val outcome = coach.extractPatternsFromCleanKorean(
+                            cleanKo = target.cleanKo,
                             existingPatterns = existingPatterns,
                             repeatCount = cluster.repeatCount,
                         )
@@ -131,18 +189,19 @@ class PatternWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                     } catch (_: Exception) {
                         db.utterances().incrementAttempts(memberIds)
                     }
-                    done++
+                    extractDone++
                 }
 
                 // 4) Build/refresh today's 10-pattern deck (0ms) and pre-cache daily Talk topics while LLM is warm!
                 _progress.value = PatternProgress(
                     running = true,
                     stage = "오늘의 10패턴·말하기 질문 캐싱 중…",
-                    done = done,
-                    total = clusters.size,
+                    done = cleanDone + extractDone,
+                    total = totalSteps.coerceAtLeast(1),
                     added = added,
                     boosted = boosted,
                     cleanedNoise = cleanedNoise,
+                    cleanedKo = cleanedKo,
                 )
                 val dailyCards = DailyDeckManager.loadOrCreateToday(db)
                 preCacheDailyTopics(db, coach, dailyCards.map { it.pattern }, deadline)
@@ -171,6 +230,7 @@ class PatternWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 KEY_ADDED to added,
                 KEY_BOOSTED to boosted,
                 KEY_CLEANED to cleanedNoise,
+                KEY_CLEANED_KO to cleanedKo,
             ),
         )
     }
@@ -206,6 +266,7 @@ class PatternWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         const val KEY_ADDED = "added"
         const val KEY_BOOSTED = "boosted"
         const val KEY_CLEANED = "cleaned"
+        const val KEY_CLEANED_KO = "cleaned_ko"
         const val KEY_ERROR = "error"
         const val NOW_WORK = "patterns-now"
         private const val KEY_FORCE = "force"

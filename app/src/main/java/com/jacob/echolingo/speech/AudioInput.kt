@@ -179,22 +179,23 @@ suspend fun recordShortWavInMemory(
     shouldStop: () -> Boolean = { false },
     onLevel: (Float) -> Unit = {},
 ): ByteArray = withContext(Dispatchers.IO) {
+    CaptureService.pauseMicForStudyAndWait()
     val preferExternal = Settings(context).preferExternalMic
     val route = acquirePreferredMicRoute(context, preferExternal)
-    val record = micRecord(route.preferredInput)
+    var record: AudioRecord? = null
     val pcmOut = ByteArrayOutputStream(SAMPLE_RATE * 2 * maxSeconds)
     val readBuf = ShortArray(1024)
     val maxSamples = SAMPLE_RATE * maxSeconds
     var totalSamples = 0
     val cancelHandle = coroutineContext[Job]?.invokeOnCompletion {
-        runCatching { record.stop() }
+        runCatching { record?.stop() }
     }
     try {
-        CaptureService.setStudyMicPaused(true)
-        record.startRecording()
+        val activeRecord = micRecord(route.preferredInput).also { record = it }
+        activeRecord.startRecording()
         while (totalSamples < maxSamples && !shouldStop()) {
             currentCoroutineContext().ensureActive()
-            val n = record.read(readBuf, 0, readBuf.size)
+            val n = activeRecord.read(readBuf, 0, readBuf.size)
             if (n <= 0) continue
             var sumSq = 0.0
             val bb = ByteBuffer.allocate(n * 2).order(ByteOrder.LITTLE_ENDIAN)
@@ -215,10 +216,11 @@ suspend fun recordShortWavInMemory(
         cancelHandle?.dispose()
         onLevel(0f)
         readBuf.fill(0)
-        runCatching { record.stop() }
-        runCatching { record.release() }
+        runCatching { record?.stop() }
+        runCatching { record?.release() }
+        record = null
         route.close()
-        CaptureService.setStudyMicPaused(false)
+        CaptureService.resumeMicFromStudy()
     }
 }
 
@@ -266,23 +268,25 @@ fun playbackRecord(projection: MediaProjection): AudioRecord = AudioRecord.Build
     .ensureInitialized("폰 소리 캡처")
 
 /**
- * Captures PCM audio, skips ONNX VAD during prolonged digital silence, accumulates exact
- * `VAD_WINDOW_SIZE` (512-sample) frames for Silero VAD, and dispatches segments asynchronously
- * so ASR inference never stalls `record.read()`.
+ * Captures PCM audio, truly releases AudioRecord hardware whenever [isPaused] is true (zero mic
+ * contention with Study speech input and zero wasted power when screen is off), skips ONNX VAD
+ * during prolonged digital silence, and dispatches segments asynchronously so ASR never stalls reads.
  */
 suspend fun streamSpeechSegments(
-    record: AudioRecord,
+    openRecord: () -> AudioRecord,
     engine: SpeechEngine,
     vadThreshold: Float = 0.42f,
     minSilenceDuration: Float = 0.60f,
     useNoiseSuppressor: Boolean = false,
     isPaused: () -> Boolean = { false },
+    onHardwareHeld: (Boolean) -> Unit = {},
     onLevel: (Float) -> Unit = {},
     onRms: (Float) -> Unit = {},
     onSegment: suspend (FloatArray) -> Unit,
 ) = withContext(Dispatchers.IO) {
     val vad = engine.newVad(threshold = vadThreshold, minSilenceDuration = minSilenceDuration)
-    val noiseSuppressor = if (useNoiseSuppressor) attachNoiseSuppressor(record) else null
+    var record: AudioRecord? = null
+    var noiseSuppressor: NoiseSuppressor? = null
     val readBuf = ShortArray(VAD_WINDOW_SIZE * 2)
     val vadWindow = FloatArray(VAD_WINDOW_SIZE)
     val preRoll = ArrayDeque<ShortArray>(PRE_ROLL_CHUNKS)
@@ -294,7 +298,19 @@ suspend fun streamSpeechSegments(
         onUndeliveredElement = { it.fill(0f) },
     )
     val cancelHandle = coroutineContext[Job]?.invokeOnCompletion {
-        runCatching { record.stop() }
+        runCatching { record?.stop() }
+    }
+
+    fun releaseActiveRecord() {
+        runCatching { noiseSuppressor?.release() }
+        noiseSuppressor = null
+        val active = record
+        record = null
+        if (active != null) {
+            runCatching { active.stop() }
+            runCatching { active.release() }
+        }
+        onHardwareHeld(false)
     }
 
     fun feedToVad(buf: ShortArray, count: Int) {
@@ -319,18 +335,44 @@ suspend fun streamSpeechSegments(
                     onSegment(segment)
                 }
             }
-            record.startRecording()
             try {
                 while (true) {
                     currentCoroutineContext().ensureActive()
-                    val n = record.read(readBuf, 0, readBuf.size)
+                    if (isPaused()) {
+                        if (record != null) {
+                            releaseActiveRecord()
+                        }
+                        onLevel(0f)
+                        onRms(0f)
+                        vadFilled = 0
+                        activeHangover = 0
+                        preRoll.clear()
+                        delay(120L)
+                        continue
+                    }
+
+                    val activeRecord = record ?: run {
+                        val opened = openRecord()
+                        record = opened
+                        noiseSuppressor = if (useNoiseSuppressor) attachNoiseSuppressor(opened) else null
+                        opened.startRecording()
+                        onHardwareHeld(true)
+                        opened
+                    }
+
+                    val n = activeRecord.read(readBuf, 0, readBuf.size)
                     if (n < 0) {
                         currentCoroutineContext().ensureActive()
+                        if (isPaused()) {
+                            releaseActiveRecord()
+                            continue
+                        }
                         throw IllegalStateException("오디오 읽기 오류 (code=$n)")
                     }
                     if (n == 0) continue
 
                     if (isPaused()) {
+                        releaseActiveRecord()
                         onLevel(0f)
                         onRms(0f)
                         vadFilled = 0
@@ -393,9 +435,7 @@ suspend fun streamSpeechSegments(
         vadWindow.fill(0f)
         preRoll.forEach { it.fill(0) }
         preRoll.clear()
-        runCatching { noiseSuppressor?.release() }
-        runCatching { record.stop() }
-        runCatching { record.release() }
+        releaseActiveRecord()
         runCatching { vad.release() }
     }
 }

@@ -352,14 +352,53 @@ object UtteranceFilter {
         "gotta" to "got to",
     )
 
+    private val LEADING_FILLERS_REGEX = Regex(
+        """^(?:(?:어+|음+|아+|으+|에+|그+|저기|아니|막|뭐야|있잖아|그러니까|그니까)[,.…\s]+)+""",
+    )
+    private val CONSECUTIVE_DUP_WORD_REGEX = Regex("""\b([가-힣a-zA-Z]{1,10})\s+\1\b""", RegexOption.IGNORE_CASE)
+
+    /** Lightweight deterministic Korean surface cleanup before LLM repair. */
+    fun cleanKoreanSurface(raw: String): String {
+        var s = raw
+            .replace(Regex("""[\u0000-\u001F]"""), " ")
+            .replace(MULTI_SPACE, " ")
+            .trim()
+        val withoutFillers = s.replace(LEADING_FILLERS_REGEX, "").trim()
+        val remainingCompact = withoutFillers.replace(NON_WORD_KO_EN, "").replace(" ", "")
+        if (remainingCompact.length >= 6) {
+            s = withoutFillers
+        }
+        repeat(2) {
+            s = s.replace(CONSECUTIVE_DUP_WORD_REGEX, "$1")
+        }
+        return s.replace(MULTI_SPACE, " ").trim()
+    }
+
+    /** Strict gate for post-LLM repaired Korean (must have zero lone jamo / foreign CJK). */
+    fun isCleanKorean(text: String): Boolean {
+        val cleaned = text.replace(MULTI_SPACE, " ").trim()
+        if (cleaned.isEmpty()) return false
+        if (LONE_JAMO_REGEX.containsMatchIn(cleaned)) return false
+        if (FOREIGN_CJK_REGEX.containsMatchIn(cleaned)) return false
+        if (WHISPER_PHANTOM_REGEX.matches(cleaned)) return false
+        return isMeaningful(cleaned)
+    }
+
     /** Returns true only if the transcribed utterance carries enough substance to learn from. */
     fun isMeaningful(raw: String): Boolean {
         val cleaned = raw.replace(MULTI_SPACE, " ").trim()
         if (cleaned.isEmpty()) return false
+        if (WHISPER_PHANTOM_REGEX.matches(cleaned)) return false
+        if (FOREIGN_CJK_REGEX.containsMatchIn(cleaned)) return false
+
+        val loneJamoCount = LONE_JAMO_REGEX.findAll(cleaned).count()
         val stripped = cleaned.replace(NON_WORD_KO_EN, "").replace(MULTI_SPACE, " ").trim()
         val compact = stripped.replace(" ", "")
         if (compact.length < 6) return false
+        // Allow at most 1 salvageable stray jamo (e.g. "ㅅ시간장") for LLM repair; drop heavier corruption.
+        if (loneJamoCount >= 2 || (loneJamoCount == 1 && compact.length < 7)) return false
         if (REPEATED_CHAR.matches(compact)) return false
+        if (REPEATED_BIGRAM_LOOP.containsMatchIn(compact)) return false
         if (FILLER_ONLY.matches(compact)) return false
 
         // Drop utterances where every token is just a filler word or 1-char grunt.
@@ -367,6 +406,22 @@ object UtteranceFilter {
         val substantive = tokens.filter { it.length >= 2 && !FILLER_ONLY.matches(it) }
         if (substantive.isEmpty()) return false
         if (tokens.size == 1 && compact.length < 7) return false
+        if (tokens.size >= 4) {
+            val singleRatio = tokens.count { it.length == 1 }.toFloat() / tokens.size
+            if (singleRatio >= 0.65f) return false
+            var maxRun = 1
+            var run = 1
+            for (i in 1 until tokens.size) {
+                if (tokens[i].equals(tokens[i - 1], ignoreCase = true)) {
+                    run++
+                    if (run > maxRun) maxRun = run
+                } else {
+                    run = 1
+                }
+            }
+            val uniqueRatio = tokens.map { it.lowercase() }.toSet().size.toFloat() / tokens.size
+            if (maxRun >= 3 || (tokens.size >= 5 && uniqueRatio < 0.45f)) return false
+        }
         return true
     }
 
