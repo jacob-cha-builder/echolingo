@@ -27,6 +27,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -371,6 +372,8 @@ private fun ReviewCard(
     var showHint by remember(difficulty) { mutableStateOf(difficulty == PracticeDifficulty.EASY) }
     var revealed by remember { mutableStateOf(false) }
     var answer by remember { mutableStateOf<String?>(null) }
+    var showTypingBox by remember { mutableStateOf(false) }
+    var typedAnswer by remember { mutableStateOf("") }
     var quickCheck by remember { mutableStateOf<UtteranceFilter.QuickCheckResult?>(null) }
     var feedback by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
@@ -418,6 +421,7 @@ private fun ReviewCard(
 
     val speechInput = rememberSpeechInputController(language = "en-US") { spoken ->
         answer = spoken
+        typedAnswer = spoken
         quickCheck = UtteranceFilter.quickCheckAnswer(pattern.template, example.en, spoken)
         revealed = true
     }
@@ -452,7 +456,40 @@ private fun ReviewCard(
                     onClick = { speechInput.start() },
                 ) { Text("🎤 말하기") }
             }
+            OutlinedButton(
+                onClick = {
+                    if (!showTypingBox && typedAnswer.isBlank() && !answer.isNullOrBlank()) {
+                        typedAnswer = answer.orEmpty()
+                    }
+                    showTypingBox = !showTypingBox
+                },
+            ) { Text("⌨️ 입력") }
             OutlinedButton(onClick = { revealed = true }) { Text("정답 보기") }
+        }
+        if (showTypingBox) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = typedAnswer,
+                    onValueChange = { typedAnswer = it },
+                    placeholder = { Text("영어로 직접 입력하거나 수정…") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                Button(
+                    enabled = typedAnswer.trim().isNotEmpty(),
+                    onClick = {
+                        val submitted = typedAnswer.trim()
+                        answer = submitted
+                        quickCheck = UtteranceFilter.quickCheckAnswer(pattern.template, example.en, submitted)
+                        revealed = true
+                        showTypingBox = false
+                    },
+                ) { Text("확인") }
+            }
         }
         if (speechInput.listening) {
             Text(

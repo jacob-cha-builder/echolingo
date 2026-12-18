@@ -16,11 +16,13 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -54,7 +56,13 @@ class TalkState {
 fun TalkScreen(db: AppDatabase, coach: Coach, speak: (String) -> Unit, state: TalkState) {
     val scope = rememberCoroutineScope()
     val busyStatus by LocalLlmEngine.busyStatus.collectAsStateWithLifecycle()
-    val speechInput = rememberSpeechInputController(language = "en-US") { state.answer = it; state.feedback = null }
+    var showTypingBox by remember { mutableStateOf(false) }
+    var typedAnswer by remember { mutableStateOf("") }
+    val speechInput = rememberSpeechInputController(language = "en-US") {
+        state.answer = it
+        typedAnswer = it
+        state.feedback = null
+    }
 
     fun loadTopic(forceAi: Boolean = false) = scope.launch {
         state.loadingTopic = true
@@ -160,6 +168,14 @@ fun TalkScreen(db: AppDatabase, coach: Coach, speak: (String) -> Unit, state: Ta
                 } else {
                     Button(onClick = { speechInput.start() }) { Text("🎤 답하기") }
                 }
+                OutlinedButton(
+                    onClick = {
+                        if (!showTypingBox && typedAnswer.isBlank() && !state.answer.isNullOrBlank()) {
+                            typedAnswer = state.answer.orEmpty()
+                        }
+                        showTypingBox = !showTypingBox
+                    },
+                ) { Text("⌨️ 입력") }
                 val spoken = state.answer
                 if (spoken != null && !speechInput.listening) {
                     OutlinedButton(enabled = !state.loadingEval && !state.loadingTopic, onClick = {
@@ -183,6 +199,25 @@ fun TalkScreen(db: AppDatabase, coach: Coach, speak: (String) -> Unit, state: Ta
                             Text("AI 상세 평가")
                         }
                     }
+                }
+            }
+            if (showTypingBox) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = typedAnswer,
+                        onValueChange = { typedAnswer = it },
+                        placeholder = { Text("영어 답변을 직접 입력하거나 수정…") },
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        enabled = typedAnswer.trim().isNotEmpty(),
+                        onClick = {
+                            state.answer = typedAnswer.trim()
+                            state.feedback = null
+                            showTypingBox = false
+                        },
+                    ) { Text("답변 적용") }
                 }
             }
             if (speechInput.listening) {

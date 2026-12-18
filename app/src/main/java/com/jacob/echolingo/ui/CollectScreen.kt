@@ -15,6 +15,7 @@ import android.os.PowerManager
 import android.provider.Settings as AndroidSettings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -77,6 +78,7 @@ import com.jacob.echolingo.data.DenoiserMode
 import com.jacob.echolingo.data.MicSourcePreset
 import com.jacob.echolingo.data.Settings
 import com.jacob.echolingo.data.Source
+import com.jacob.echolingo.data.Utterance
 import com.jacob.echolingo.llm.LocalLlmEngine
 import com.jacob.echolingo.llm.LocalLlmModels
 import com.jacob.echolingo.llm.LocalLlmPreset
@@ -138,6 +140,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
     var minRecScore by remember { mutableFloatStateOf(settings.minRecognitionScore) }
     var micHighBoost by remember { mutableStateOf(settings.micHighBoost) }
     var denoiserMode by remember { mutableStateOf(settings.denoiserMode) }
+    var denoiseMedia by remember { mutableStateOf(settings.denoiseMedia) }
     var preferExternalMic by remember { mutableStateOf(settings.preferExternalMic) }
     var micSourcePreset by remember { mutableStateOf(settings.micSourcePreset) }
     var keepCaptureScreenOff by remember { mutableStateOf(settings.keepCaptureScreenOff) }
@@ -181,6 +184,11 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
     val versionName = remember { AppUpdater.currentVersion(context) }
     var showPatchNotes by remember { mutableStateOf(false) }
     var showClearUtterancesDialog by remember { mutableStateOf(false) }
+    var quickKoInput by remember { mutableStateOf("") }
+    var editingUtterance by remember { mutableStateOf<Utterance?>(null) }
+    var editingText by remember { mutableStateOf("") }
+    var showModelSettings by remember { mutableStateOf(!modelsReady || !localLlmReady) }
+    var showAdvancedSettings by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         AppUpdater.checkIfNeeded(context)
@@ -332,6 +340,60 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
             },
             dismissButton = {
                 TextButton(onClick = { showClearUtterancesDialog = false }) {
+                    Text("취소")
+                }
+            },
+        )
+    }
+
+    editingUtterance?.let { target ->
+        AlertDialog(
+            onDismissRequest = { editingUtterance = null },
+            title = { Text("수집 문장 수정") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = editingText,
+                        onValueChange = { editingText = it },
+                        label = { Text("한국어 문장") },
+                        modifier = Modifier.fillMaxWidth(),
+                        maxLines = 4,
+                    )
+                    if (target.processed) {
+                        OutlinedButton(
+                            enabled = editingText.trim().isNotEmpty(),
+                            onClick = {
+                                val updated = editingText.trim()
+                                editingUtterance = null
+                                scope.launch {
+                                    db.utterances().updateTextAndRequeue(target.id, updated)
+                                    message = "문장을 수정하고 패턴화 대기열에 다시 넣었어요."
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("저장 후 다시 패턴화 대기")
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = editingText.trim().isNotEmpty(),
+                    onClick = {
+                        val updated = editingText.trim()
+                        editingUtterance = null
+                        scope.launch {
+                            db.utterances().updateText(target.id, updated)
+                            message = "문장을 수정했어요."
+                        }
+                    },
+                ) {
+                    Text("저장")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingUtterance = null }) {
                     Text("취소")
                 }
             },
@@ -669,6 +731,38 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                 }
             }
             Spacer(Modifier.padding(top = 6.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = quickKoInput,
+                    onValueChange = { quickKoInput = it },
+                    placeholder = { Text("영어로 배우고 싶은 한국어 문장 직접 추가…") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                Button(
+                    enabled = quickKoInput.trim().length >= 4,
+                    onClick = {
+                        val toAdd = quickKoInput.trim()
+                        quickKoInput = ""
+                        scope.launch {
+                            db.utterances().insert(
+                                Utterance(
+                                    text = toAdd,
+                                    source = Source.ME,
+                                    lang = "ko",
+                                    createdAt = System.currentTimeMillis(),
+                                ),
+                            )
+                            message = "한국어 문장을 직접 추가했어요. '지금 패턴화'로 바로 영어로 만들 수 있어요."
+                        }
+                    },
+                ) { Text("추가") }
+            }
+            Spacer(Modifier.padding(top = 6.dp))
             OutlinedCard(Modifier.fillMaxWidth()) {
                 if (recent.isEmpty()) {
                     Text(
@@ -691,7 +785,15 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                     .format(TIME_FORMATTER)
                             }
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable(enabled = !patternRunning) {
+                                            editingUtterance = u
+                                            editingText = u.text
+                                        },
+                                ) {
                                     val tag = when (u.source) {
                                         Source.ME -> "🙋"
                                         Source.OTHER -> "👥"
@@ -703,13 +805,14 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                             formattedTime + when {
                                                 u.processed -> " · 패턴화됨"
                                                 patternRunning -> " · 패턴화 중…"
-                                                else -> ""
+                                                else -> " · 탭해서 수정"
                                             },
                                             style = MaterialTheme.typography.labelSmall,
                                         )
                                     }
                                     TextButton(
                                         enabled = !patternRunning,
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                                         onClick = { scope.launch { db.utterances().delete(u.id) } },
                                     ) { Text("삭제") }
                                 }
@@ -721,561 +824,610 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
             }
         }
 
-        // 4. On-device Local AI Model settings (Pure local LiteRT-LM)
-        item {
-            HorizontalDivider()
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("온디바이스 AI 모델 (LiteRT-LM)", style = MaterialTheme.typography.titleMedium)
-                LocalLlmSelector(
-                    selected = selectedLocalPreset,
-                    ready = localLlmReady,
-                    expanded = localLlmMenuExpanded,
-                    useGpu = localLlmUseGpu,
-                    includeMedia = localIncludeMedia,
-                    chargingOnly = localChargingOnly,
-                    downloading = llmDownload.inProgress,
-                    downloadTargetId = llmDownload.targetId,
-                    downloadProgress = llmDownload.progress,
-                    downloadedMb = llmDownload.downloadedMb,
-                    totalMb = llmDownload.totalMb,
-                    installedIds = installedLlm,
-                    onExpandedChange = { localLlmMenuExpanded = it },
-                    onSelect = { preset ->
-                        localLlmId = preset.id
-                        settings.localLlmId = preset.id
-                        localLlmMenuExpanded = false
-                    },
-                    onToggleGpu = { gpu ->
-                        localLlmUseGpu = gpu
-                        settings.localLlmUseGpu = gpu
-                    },
-                    onToggleIncludeMedia = { inc ->
-                        localIncludeMedia = inc
-                        settings.localIncludeMedia = inc
-                    },
-                    onToggleChargingOnly = { chg ->
-                        localChargingOnly = chg
-                        settings.localChargingOnly = chg
-                        PatternWorker.schedule(context)
-                    },
-                    onDownload = {
-                        message = null
-                        LocalLlmModels.startDownload(context, selectedLocalPreset)
-                    },
-                    onCancelDownload = { LocalLlmModels.cancelDownload() },
-                    onDelete = {
-                        if (!LocalLlmModels.delete(context, selectedLocalPreset.id)) {
-                            message = "모델이 사용 중이거나 다운로드 중이라 삭제할 수 없어요."
-                        }
-                    },
-                    onUnloadRam = {
-                        val freedNow = LocalLlmEngine.unload()
-                        message = if (freedNow) {
-                            "로컬 AI 메모리를 비웠어요."
-                        } else {
-                            "추론 중이라 작업이 끝나는 즉시 메모리를 비울게요."
-                        }
-                    },
-                )
-            }
-        }
-
-        // 5. STT Model selector & downloader
-        item {
-            HorizontalDivider()
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("음성 인식 모델 (STT)", style = MaterialTheme.typography.titleMedium)
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    SttModel.entries.forEach { m ->
-                        val ready = m.isBuiltIn || m in installedStt
-                        FilterChip(
-                            selected = sttModel == m,
-                            onClick = {
-                                sttModel = m
-                                settings.sttModel = m
-                                if (micActive && ready) {
-                                    CaptureService.restartMicIfActive(context)
-                                    message = "음성 인식 모델을 '${m.label.substringBefore(" (")}'로 즉시 전환했어요."
-                                }
-                            },
-                            label = {
-                                Text(if (ready) "✓ ${m.label.substringBefore(" (")}" else m.label.substringBefore(" ("))
-                            },
-                        )
-                    }
-                }
-                Text("${sttModel.label} · ${sttModel.sizeHint}", style = MaterialTheme.typography.bodyMedium)
-                Text(sttModel.description, style = MaterialTheme.typography.bodySmall)
-                if (sttModel.isBuiltIn) {
-                    Text("✓ 기기 내장 (다운로드 0MB · 바로 사용 가능)", style = MaterialTheme.typography.bodySmall)
-                } else if (sttDownload.inProgress) {
-                    val file = sttDownload.currentFile.orEmpty()
-                    val mbInfo = if (sttDownload.totalMb > 0f) {
-                        " (${"%.1f".format(sttDownload.downloadedMb)} / ${"%.1f".format(sttDownload.totalMb)} MB)"
-                    } else {
-                        ""
-                    }
-                    Text(if (file.isNotBlank()) "$file 내려받는 중…$mbInfo" else "다운로드 준비 중…")
-                    LinearProgressIndicator(progress = { sttDownload.progress }, modifier = Modifier.fillMaxWidth())
-                    OutlinedButton(onClick = { Models.cancelDownload() }) { Text("다운로드 취소") }
-                } else if (!modelsReady) {
-                    Button(onClick = {
-                        message = null
-                        Models.startDownload(context, sttModel)
-                    }) { Text("${sttModel.label.substringBefore(" (")} 모델 내려받기 (${sttModel.sizeHint})") }
-                } else {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        val curBytes = sttSizes[sttModel] ?: 0L
-                        val sizeTag = if (curBytes > 0L) " (${formatBytesMb(curBytes)})" else ""
-                        Text("✓ 설치됨$sizeTag", style = MaterialTheme.typography.bodySmall)
-                        if (!running) {
-                            TextButton(onClick = {
-                                val freed = Models.deleteAsrFiles(context, sttModel)
-                                message = "${sttModel.label.substringBefore(" (")} 삭제 완료 (${formatBytesMb(freed)} 확보)"
-                            }) {
-                                Text("삭제")
-                            }
-                        }
-                    }
-                }
-                if (!sttModel.isBuiltIn) {
-                    HorizontalDivider()
-                    Text("🎙 마이크 입력 소스 (온디바이스 STT 전용)", style = MaterialTheme.typography.titleSmall)
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        MicSourcePreset.entries.forEach { preset ->
-                            FilterChip(
-                                selected = micSourcePreset == preset,
-                                onClick = {
-                                    micSourcePreset = preset
-                                    settings.micSourcePreset = preset
-                                    if (micActive) {
-                                        CaptureService.restartMicIfActive(context)
-                                        message = "마이크 소스를 '${preset.label}'로 즉시 변경했어요."
-                                    }
-                                },
-                                label = { Text(preset.label) },
-                            )
-                        }
-                    }
-                    Text(micSourcePreset.description, style = MaterialTheme.typography.bodySmall)
-                }
-                HorizontalDivider()
-                Text("✨ AI 노이즈·울림 제거 (소프트웨어 후처리)", style = MaterialTheme.typography.titleSmall)
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    DenoiserMode.entries.forEach { dm ->
-                        val installed = dm == DenoiserMode.OFF || dm in denoiserSizes
-                        FilterChip(
-                            selected = denoiserMode == dm,
-                            enabled = !sttDownload.inProgress,
-                            onClick = {
-                                if (dm == DenoiserMode.OFF || Models.denoiserReady(context, dm)) {
-                                    denoiserMode = dm
-                                    settings.denoiserMode = dm
-                                } else {
-                                    message = "${dm.label}(${dm.sizeHint}) 모델을 내려받는 중…"
-                                    Models.downloadDenoiser(context, dm) {
-                                        denoiserMode = dm
-                                        settings.denoiserMode = dm
-                                        message = "✨ ${dm.label} AI 노이즈·울림 제거가 활성화되었어요!"
-                                    }
-                                }
-                            },
-                            label = {
-                                Text(
-                                    when {
-                                        dm == DenoiserMode.OFF -> dm.label
-                                        installed -> "✓ ${dm.label}"
-                                        else -> "${dm.label} ${dm.sizeHint}"
-                                    },
-                                )
-                            },
-                        )
-                    }
-                }
-                Text(denoiserMode.description, style = MaterialTheme.typography.bodySmall)
-            }
-        }
-
-        // 5.5. Unified Model Storage & Deletion Manager
+        // 4. Collapsible AI & STT Model + Storage Settings
         item {
             val totalBytes = sttSizes.values.sum() + llmSizes.values.sum() + denoiserSizes.values.sum()
             val unusedStt = sttSizes.keys.filter { it != sttModel }
             val unusedLlm = llmSizes.keys.filter { it != localLlmId }
             val unusedDenoisers = denoiserSizes.keys.filter { it != denoiserMode }
             val hasUnused = unusedStt.isNotEmpty() || unusedLlm.isNotEmpty() || unusedDenoisers.isNotEmpty()
+            val modelsExpanded = showModelSettings || sttDownload.inProgress || llmDownload.inProgress || !modelsReady || !localLlmReady
 
             HorizontalDivider()
             OutlinedCard(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
-                        Modifier.fillMaxWidth(),
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { showModelSettings = !modelsExpanded },
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("💾 설치된 모델 · 저장공간 관리", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            formatBytesMb(totalBytes),
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
+                        Column(Modifier.weight(1f)) {
+                            Text("🤖 AI · 음성 모델 · 저장공간", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "${selectedLocalPreset.displayName.substringBefore(" (")} · ${sttModel.label.substringBefore(" (")} · ${formatBytesMb(totalBytes)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Text(if (modelsExpanded) "접기 ▲" else "열기 ▼", style = MaterialTheme.typography.labelMedium)
                     }
-                    if (sttSizes.isEmpty() && llmSizes.isEmpty() && denoiserSizes.isEmpty()) {
-                        Text("설치된 AI 모델이 없습니다.", style = MaterialTheme.typography.bodySmall)
-                    } else {
-                        if (hasUnused) {
-                            OutlinedButton(
-                                enabled = !sttDownload.inProgress && !llmDownload.inProgress,
-                                onClick = {
-                                    var freed = 0L
-                                    for (m in unusedStt) {
-                                        freed += Models.deleteAsrFiles(context, m)
-                                    }
-                                    for (dm in unusedDenoisers) {
-                                        freed += Models.deleteDenoiser(context, dm)
-                                    }
-                                    for (id in unusedLlm) {
-                                        val sz = llmSizes[id] ?: 0L
-                                        if (LocalLlmModels.delete(context, id)) freed += sz
-                                    }
-                                    message = if (freed > 0L) {
-                                        "미사용 모델 정리 완료! ${formatBytesMb(freed)} 용량을 확보했어요."
-                                    } else {
-                                        "정리할 미사용 모델이 없어요."
+
+                    if (modelsExpanded) {
+                        HorizontalDivider()
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("온디바이스 AI 모델 (LiteRT-LM)", style = MaterialTheme.typography.titleSmall)
+                            LocalLlmSelector(
+                                selected = selectedLocalPreset,
+                                ready = localLlmReady,
+                                expanded = localLlmMenuExpanded,
+                                useGpu = localLlmUseGpu,
+                                includeMedia = localIncludeMedia,
+                                chargingOnly = localChargingOnly,
+                                downloading = llmDownload.inProgress,
+                                downloadTargetId = llmDownload.targetId,
+                                downloadProgress = llmDownload.progress,
+                                downloadedMb = llmDownload.downloadedMb,
+                                totalMb = llmDownload.totalMb,
+                                installedIds = installedLlm,
+                                onExpandedChange = { localLlmMenuExpanded = it },
+                                onSelect = { preset ->
+                                    localLlmId = preset.id
+                                    settings.localLlmId = preset.id
+                                    localLlmMenuExpanded = false
+                                },
+                                onToggleGpu = { gpu ->
+                                    localLlmUseGpu = gpu
+                                    settings.localLlmUseGpu = gpu
+                                },
+                                onToggleIncludeMedia = { inc ->
+                                    localIncludeMedia = inc
+                                    settings.localIncludeMedia = inc
+                                },
+                                onToggleChargingOnly = { chg ->
+                                    localChargingOnly = chg
+                                    settings.localChargingOnly = chg
+                                    PatternWorker.schedule(context)
+                                },
+                                onDownload = {
+                                    message = null
+                                    LocalLlmModels.startDownload(context, selectedLocalPreset)
+                                },
+                                onCancelDownload = { LocalLlmModels.cancelDownload() },
+                                onDelete = {
+                                    if (!LocalLlmModels.delete(context, selectedLocalPreset.id)) {
+                                        message = "모델이 사용 중이거나 다운로드 중이라 삭제할 수 없어요."
                                     }
                                 },
-                            ) { Text("🧹 사용 안 하는 모델 일괄 정리") }
-                        }
-
-                        sttSizes.entries.forEach { (model, bytes) ->
-                            val isCurrent = model == sttModel
-                            val canDelete = !(running && isCurrent) && !sttDownload.inProgress
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        "🎙 ${model.label.substringBefore(" (")}" + if (isCurrent) " (사용 중)" else "",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                    )
-                                    Text(formatBytesMb(bytes), style = MaterialTheme.typography.labelSmall)
-                                }
-                                TextButton(
-                                    enabled = canDelete,
-                                    onClick = {
-                                        val freed = Models.deleteAsrFiles(context, model)
-                                        message = "${model.label.substringBefore(" (")} 삭제 완료 (${formatBytesMb(freed)} 확보)"
-                                    },
-                                ) { Text("삭제") }
-                            }
-                        }
-
-                        denoiserSizes.entries.forEach { (dm, bytes) ->
-                            val isCurrent = dm == denoiserMode
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        "✨ AI 노이즈 제거: ${dm.label}" + if (isCurrent) " (켜짐)" else "",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                    )
-                                    Text(formatBytesMb(bytes), style = MaterialTheme.typography.labelSmall)
-                                }
-                                TextButton(
-                                    enabled = !(running && isCurrent),
-                                    onClick = {
-                                        if (isCurrent) {
-                                            denoiserMode = DenoiserMode.OFF
-                                            settings.denoiserMode = DenoiserMode.OFF
-                                        }
-                                        val freed = Models.deleteDenoiser(context, dm)
-                                        message = "${dm.label} 삭제 완료 (${formatBytesMb(freed)} 확보)"
-                                    },
-                                ) { Text("삭제") }
-                            }
-                        }
-
-                        llmSizes.entries.forEach { (id, bytes) ->
-                            val preset = LocalLlmModels.presetById(id)
-                            val isCurrent = id == localLlmId
-                            val canDelete = !(patternRunning && isCurrent) && !llmDownload.inProgress
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        "🧠 ${preset.displayName.substringBefore(" (")}" + if (isCurrent) " (사용 중)" else "",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                    )
-                                    Text(formatBytesMb(bytes), style = MaterialTheme.typography.labelSmall)
-                                }
-                                TextButton(
-                                    enabled = canDelete,
-                                    onClick = {
-                                        if (LocalLlmModels.delete(context, id)) {
-                                            message = "${preset.displayName.substringBefore(" (")} 삭제 완료 (${formatBytesMb(bytes)} 확보)"
-                                        } else {
-                                            message = "모델이 사용 중이라 지금 삭제할 수 없어요."
-                                        }
-                                    },
-                                ) { Text("삭제") }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 6. Mic distance, recognition quality & speaker filter
-        item {
-            HorizontalDivider()
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("마이크 거리 · 인식 품질 · 화자 필터", style = MaterialTheme.typography.titleMedium)
-                Text(
-                    "먼 목소리 차단 (최소 음량 ${"%.3f".format(minMicRms)} · 높을수록 가까운 목소리만 수집)",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                Slider(
-                    value = minMicRms,
-                    onValueChange = { minMicRms = it },
-                    onValueChangeFinished = { settings.minMicRms = minMicRms },
-                    valueRange = 0.003f..0.050f,
-                )
-                Text(
-                    "최소 인식 점수 ${"%.2f".format(minRecScore)} (파편·반복·저신뢰 인식 제외)",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                Slider(
-                    value = minRecScore,
-                    onValueChange = { minRecScore = it },
-                    onValueChangeFinished = { settings.minRecognitionScore = minRecScore },
-                    valueRange = 0.35f..0.85f,
-                )
-                ToggleRow(
-                    title = "🎧 블루투스 이어폰·외장 마이크 우선 수음",
-                    subtitle = "버즈·에어팟·USB-C 마이크 연결 시 입에 가까운 외장 마이크로 우선 수집 (즉시 반영)",
-                    checked = preferExternalMic,
-                ) { on ->
-                    if (on) {
-                        withBluetoothPermission {
-                            preferExternalMic = true
-                            settings.preferExternalMic = true
-                            if (micActive) {
-                                CaptureService.restartMicIfActive(context)
-                                message = "블루투스/외장 마이크 경로로 즉시 재연결했습니다."
-                            }
-                        }
-                    } else {
-                        preferExternalMic = false
-                        settings.preferExternalMic = false
-                        if (micActive) {
-                            CaptureService.restartMicIfActive(context)
-                            message = "내장 마이크 경로로 즉시 전환했습니다."
-                        }
-                    }
-                }
-                ToggleRow(
-                    title = "강한 수음 부스트 (최대 8.5배 증폭)",
-                    subtitle = "폰을 책상에 두고 쓸 때 작은 목소리를 더 크게 보정 (기본 6배 자동 레벨링 + 85Hz 잡음 제거는 상시 적용)",
-                    checked = micHighBoost,
-                ) {
-                    micHighBoost = it
-                    settings.micHighBoost = it
-                }
-                HorizontalDivider()
-                Text("🔔 상단 알림 설정", style = MaterialTheme.typography.titleMedium)
-                ToggleRow(
-                    title = "상단 학습·패턴 알림 받기",
-                    subtitle = "새 패턴 정제 완료 알림 + 하루 1회 1분 퀴즈 미리보기 (수집 중 상단바에서 일시중지/지금 정제/중지 제어 가능)",
-                    checked = notificationsEnabled,
-                ) { on ->
-                    if (on) {
-                        withNotifPermission {
-                            notificationsEnabled = true
-                            settings.notificationsEnabled = true
-                        }
-                    } else {
-                        notificationsEnabled = false
-                        settings.notificationsEnabled = false
-                    }
-                }
-                OutlinedButton(onClick = {
-                    withNotifPermission {
-                        scope.launch {
-                            val sample = DailyDeckManager.loadOrCreateToday(db).randomOrNull()?.pattern
-                            val posted = StudyNotifications.notifyDailyQuiz(
-                                context = context,
-                                sample = sample,
-                                streakDays = settings.activeStreakDays(),
-                                ignoreEnabledFlag = true,
+                                onUnloadRam = {
+                                    val freedNow = LocalLlmEngine.unload()
+                                    message = if (freedNow) {
+                                        "로컬 AI 메모리를 비웠어요."
+                                    } else {
+                                        "추론 중이라 작업이 끝나는 즉시 메모리를 비울게요."
+                                    }
+                                },
                             )
-                            message = if (posted) {
-                                "상단 알림을 보냈어요! 알림창을 내려 확인해 보세요."
+                        }
+
+                        HorizontalDivider()
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("음성 인식 모델 (STT)", style = MaterialTheme.typography.titleSmall)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                SttModel.entries.forEach { m ->
+                                    val ready = m.isBuiltIn || m in installedStt
+                                    FilterChip(
+                                        selected = sttModel == m,
+                                        onClick = {
+                                            sttModel = m
+                                            settings.sttModel = m
+                                            if (micActive && ready) {
+                                                CaptureService.restartMicIfActive(context)
+                                                message = "음성 인식 모델을 '${m.label.substringBefore(" (")}'로 즉시 전환했어요."
+                                            }
+                                        },
+                                        label = {
+                                            Text(if (ready) "✓ ${m.label.substringBefore(" (")}" else m.label.substringBefore(" ("))
+                                        },
+                                    )
+                                }
+                            }
+                            Text("${sttModel.label} · ${sttModel.sizeHint}", style = MaterialTheme.typography.bodyMedium)
+                            Text(sttModel.description, style = MaterialTheme.typography.bodySmall)
+                            if (sttModel.isBuiltIn) {
+                                Text("✓ 기기 내장 (다운로드 0MB · 바로 사용 가능)", style = MaterialTheme.typography.bodySmall)
+                            } else if (sttDownload.inProgress) {
+                                val file = sttDownload.currentFile.orEmpty()
+                                val mbInfo = if (sttDownload.totalMb > 0f) {
+                                    " (${"%.1f".format(sttDownload.downloadedMb)} / ${"%.1f".format(sttDownload.totalMb)} MB)"
+                                } else {
+                                    ""
+                                }
+                                Text(if (file.isNotBlank()) "$file 내려받는 중…$mbInfo" else "다운로드 준비 중…")
+                                LinearProgressIndicator(progress = { sttDownload.progress }, modifier = Modifier.fillMaxWidth())
+                                OutlinedButton(onClick = { Models.cancelDownload() }) { Text("다운로드 취소") }
+                            } else if (!modelsReady) {
+                                Button(onClick = {
+                                    message = null
+                                    Models.startDownload(context, sttModel)
+                                }) { Text("${sttModel.label.substringBefore(" (")} 모델 내려받기 (${sttModel.sizeHint})") }
                             } else {
-                                "알림 권한이 꺼져 있어 알림을 표시하지 못했습니다."
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    val curBytes = sttSizes[sttModel] ?: 0L
+                                    val sizeTag = if (curBytes > 0L) " (${formatBytesMb(curBytes)})" else ""
+                                    Text("✓ 설치됨$sizeTag", style = MaterialTheme.typography.bodySmall)
+                                    if (!running) {
+                                        TextButton(onClick = {
+                                            val freed = Models.deleteAsrFiles(context, sttModel)
+                                            message = "${sttModel.label.substringBefore(" (")} 삭제 완료 (${formatBytesMb(freed)} 확보)"
+                                        }) {
+                                            Text("삭제")
+                                        }
+                                    }
+                                }
+                            }
+                            if (!sttModel.isBuiltIn) {
+                                HorizontalDivider()
+                                Text("🎙 마이크 입력 소스 (온디바이스 STT 전용)", style = MaterialTheme.typography.titleSmall)
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    MicSourcePreset.entries.forEach { preset ->
+                                        FilterChip(
+                                            selected = micSourcePreset == preset,
+                                            onClick = {
+                                                micSourcePreset = preset
+                                                settings.micSourcePreset = preset
+                                                if (micActive) {
+                                                    CaptureService.restartMicIfActive(context)
+                                                    message = "마이크 소스를 '${preset.label}'로 즉시 변경했어요."
+                                                }
+                                            },
+                                            label = { Text(preset.label) },
+                                        )
+                                    }
+                                }
+                                Text(micSourcePreset.description, style = MaterialTheme.typography.bodySmall)
+                            }
+                            HorizontalDivider()
+                            Text("✨ AI 노이즈·울림 제거 (소프트웨어 후처리)", style = MaterialTheme.typography.titleSmall)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                DenoiserMode.entries.forEach { dm ->
+                                    val installed = dm == DenoiserMode.OFF || dm in denoiserSizes
+                                    FilterChip(
+                                        selected = denoiserMode == dm,
+                                        enabled = !sttDownload.inProgress,
+                                        onClick = {
+                                            if (dm == DenoiserMode.OFF || Models.denoiserReady(context, dm)) {
+                                                denoiserMode = dm
+                                                settings.denoiserMode = dm
+                                            } else {
+                                                message = "${dm.label}(${dm.sizeHint}) 모델을 내려받는 중…"
+                                                Models.downloadDenoiser(context, dm) {
+                                                    denoiserMode = dm
+                                                    settings.denoiserMode = dm
+                                                    message = "✨ ${dm.label} AI 노이즈·울림 제거가 활성화되었어요!"
+                                                }
+                                            }
+                                        },
+                                        label = {
+                                            Text(
+                                                when {
+                                                    dm == DenoiserMode.OFF -> dm.label
+                                                    installed -> "✓ ${dm.label}"
+                                                    else -> "${dm.label} ${dm.sizeHint}"
+                                                },
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                            Text(denoiserMode.description, style = MaterialTheme.typography.bodySmall)
+                            if (denoiserMode != DenoiserMode.OFF) {
+                                ToggleRow(
+                                    title = "📺 폰 소리(유튜브 BGM)에도 노이즈 제거 적용",
+                                    subtitle = "유튜브 배경음악·효과음을 억제해 한국어 인식 정확도를 높입니다 (실험 옵션)",
+                                    checked = denoiseMedia,
+                                ) { on ->
+                                    denoiseMedia = on
+                                    settings.denoiseMedia = on
+                                }
+                            }
+                        }
+
+                        HorizontalDivider()
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("💾 설치된 모델 · 저장공간 관리", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    formatBytesMb(totalBytes),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                            if (sttSizes.isEmpty() && llmSizes.isEmpty() && denoiserSizes.isEmpty()) {
+                                Text("설치된 AI 모델이 없습니다.", style = MaterialTheme.typography.bodySmall)
+                            } else {
+                                if (hasUnused) {
+                                    OutlinedButton(
+                                        enabled = !sttDownload.inProgress && !llmDownload.inProgress,
+                                        onClick = {
+                                            var freed = 0L
+                                            for (m in unusedStt) {
+                                                freed += Models.deleteAsrFiles(context, m)
+                                            }
+                                            for (dm in unusedDenoisers) {
+                                                freed += Models.deleteDenoiser(context, dm)
+                                            }
+                                            for (id in unusedLlm) {
+                                                val sz = llmSizes[id] ?: 0L
+                                                if (LocalLlmModels.delete(context, id)) freed += sz
+                                            }
+                                            message = if (freed > 0L) {
+                                                "미사용 모델 정리 완료! ${formatBytesMb(freed)} 용량을 확보했어요."
+                                            } else {
+                                                "정리할 미사용 모델이 없어요."
+                                            }
+                                        },
+                                    ) { Text("🧹 사용 안 하는 모델 일괄 정리") }
+                                }
+
+                                sttSizes.entries.forEach { (model, bytes) ->
+                                    val isCurrent = model == sttModel
+                                    val canDelete = !(running && isCurrent) && !sttDownload.inProgress
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text(
+                                                "🎙 ${model.label.substringBefore(" (")}" + if (isCurrent) " (사용 중)" else "",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                            )
+                                            Text(formatBytesMb(bytes), style = MaterialTheme.typography.labelSmall)
+                                        }
+                                        TextButton(
+                                            enabled = canDelete,
+                                            onClick = {
+                                                val freed = Models.deleteAsrFiles(context, model)
+                                                message = "${model.label.substringBefore(" (")} 삭제 완료 (${formatBytesMb(freed)} 확보)"
+                                            },
+                                        ) { Text("삭제") }
+                                    }
+                                }
+
+                                denoiserSizes.entries.forEach { (dm, bytes) ->
+                                    val isCurrent = dm == denoiserMode
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text(
+                                                "✨ AI 노이즈 제거: ${dm.label}" + if (isCurrent) " (켜짐)" else "",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                            )
+                                            Text(formatBytesMb(bytes), style = MaterialTheme.typography.labelSmall)
+                                        }
+                                        TextButton(
+                                            enabled = !(running && isCurrent),
+                                            onClick = {
+                                                if (isCurrent) {
+                                                    denoiserMode = DenoiserMode.OFF
+                                                    settings.denoiserMode = DenoiserMode.OFF
+                                                }
+                                                val freed = Models.deleteDenoiser(context, dm)
+                                                message = "${dm.label} 삭제 완료 (${formatBytesMb(freed)} 확보)"
+                                            },
+                                        ) { Text("삭제") }
+                                    }
+                                }
+
+                                llmSizes.entries.forEach { (id, bytes) ->
+                                    val preset = LocalLlmModels.presetById(id)
+                                    val isCurrent = id == localLlmId
+                                    val canDelete = !(patternRunning && isCurrent) && !llmDownload.inProgress
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text(
+                                                "🧠 ${preset.displayName.substringBefore(" (")}" + if (isCurrent) " (사용 중)" else "",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                            )
+                                            Text(formatBytesMb(bytes), style = MaterialTheme.typography.labelSmall)
+                                        }
+                                        TextButton(
+                                            enabled = canDelete,
+                                            onClick = {
+                                                if (LocalLlmModels.delete(context, id)) {
+                                                    message = "${preset.displayName.substringBefore(" (")} 삭제 완료 (${formatBytesMb(bytes)} 확보)"
+                                                } else {
+                                                    message = "모델이 사용 중이라 지금 삭제할 수 없어요."
+                                                }
+                                            },
+                                        ) { Text("삭제") }
+                                    }
+                                }
                             }
                         }
                     }
-                }) { Text("🔔 상단 퀴즈 알림 테스트") }
-                HorizontalDivider()
-                ToggleRow("내 목소리만 남기기", "마이크 수집 시 내 목소리만 저장 (목소리 등록 필요)", meOnly) {
-                    meOnly = it
-                    settings.meOnly = it
                 }
-                Text(
-                    if (hasVoiceprint) "목소리 등록됨" else "목소리 미등록 (마이크 소리는 모두 '나'로 기록됩니다)",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                if (enrollState.inProgress) {
-                    Text("10초 동안 평소처럼 계속 말해주세요…")
-                    LinearProgressIndicator(progress = { enrollState.progress }, modifier = Modifier.fillMaxWidth())
-                } else {
-                    OutlinedButton(
-                        enabled = voiceEnrollReady,
-                        onClick = {
-                            message = null
-                            withMic { VoiceEnrollment.start(context, seconds = 10) }
-                        },
-                    ) { Text(if (hasVoiceprint) "목소리 다시 등록" else "내 목소리 등록 (10초)") }
-                    Text(
-                        if (!voiceEnrollReady) {
-                            "음성 모델을 먼저 내려받으면 목소리를 등록할 수 있습니다."
-                        } else if (micActive) {
-                            "수집 중에도 바로 등록할 수 있어요 (10초간 마이크 수집 자동 일시중지 후 재개)"
-                        } else {
-                            "언제든 내 목소리를 다시 등록해 화자 판별 정확도를 높일 수 있어요."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-                Text("화자 판별 기준 ${"%.2f".format(threshold)} (높을수록 엄격)", style = MaterialTheme.typography.bodySmall)
-                Slider(
-                    value = threshold,
-                    onValueChange = { threshold = it },
-                    onValueChangeFinished = { settings.speakerThreshold = threshold },
-                    valueRange = 0.3f..0.8f,
-                )
             }
         }
 
-        // 7. Diagnostic / Evaluation Log Export (Clipboard, Share, or Private GitHub Repo)
+        // 5. Collapsible Advanced Audio, Notifications, Voiceprint & Diagnostic Export
         item {
+            val advancedExpanded = showAdvancedSettings || enrollState.inProgress
             HorizontalDivider()
             OutlinedCard(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("🧪 테스트 로그 수집 · 내보내기", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        "최근 수집 문장(최대 50개) + 패턴(최대 25개) + 오디오/AI 설정을 JSON으로 묶어 품질 점검에 활용합니다. (오디오 파일 없음)",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedButton(
-                            enabled = !logExportBusy,
-                            onClick = {
-                                scope.launch {
-                                    logExportBusy = true
-                                    try {
-                                        val report = DiagnosticExporter.buildReportJson(context, db, settings)
-                                        val cm = context.getSystemService(ClipboardManager::class.java)
-                                        cm?.setPrimaryClip(ClipData.newPlainText("EchoLingo Diagnostic Report", report))
-                                        message = "📋 진단 리포트를 클립보드에 복사했어요! 채팅에 붙여넣어 품질 점검을 받으세요."
-                                    } catch (e: Exception) {
-                                        message = "리포트 복사 실패: ${e.message ?: e.toString()}"
-                                    } finally {
-                                        logExportBusy = false
-                                    }
-                                }
-                            },
-                        ) { Text("📋 리포트 복사") }
-                        OutlinedButton(
-                            enabled = !logExportBusy,
-                            onClick = {
-                                scope.launch {
-                                    logExportBusy = true
-                                    try {
-                                        val report = DiagnosticExporter.buildReportJson(context, db, settings)
-                                        val send = Intent(Intent.ACTION_SEND).apply {
-                                            type = "text/plain"
-                                            putExtra(Intent.EXTRA_SUBJECT, "EchoLingo 진단 리포트 (v$versionName)")
-                                            putExtra(Intent.EXTRA_TEXT, report)
-                                        }
-                                        context.startActivity(Intent.createChooser(send, "EchoLingo 진단 리포트 공유"))
-                                    } catch (e: Exception) {
-                                        message = "리포트 공유 실패: ${e.message ?: e.toString()}"
-                                    } finally {
-                                        logExportBusy = false
-                                    }
-                                }
-                            },
-                        ) { Text("📤 공유하기") }
-                    }
-
-                    TextButton(
-                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
-                        onClick = { showGitUploadFields = !showGitUploadFields },
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { showAdvancedSettings = !advancedExpanded },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            if (showGitUploadFields) "☁️ 비공개 GitHub 업로드 접기 ▲" else "☁️ 비공개 GitHub 레포로 바로 올리기 ▼",
-                        )
+                        Column(Modifier.weight(1f)) {
+                            Text("⚙️ 고급 오디오 · 알림 · 화자 · 테스트 로그", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "블루투스 · 먼 목소리 차단 · 상단 알림 · 내 목소리 등록 · 진단 리포트",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Text(if (advancedExpanded) "접기 ▲" else "열기 ▼", style = MaterialTheme.typography.labelMedium)
                     }
 
-                    if (showGitUploadFields) {
-                        Text(
-                            "개인 말소리 보호를 위해 반드시 비공개 레포(예: jacob-cha-builder/echolingo-logs)와 본인 Fine-grained PAT(Contents: Read & Write)만 입력하세요. 토큰은 이 기기에만 저장됩니다.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        OutlinedTextField(
-                            value = logGitRepo,
-                            onValueChange = {
-                                logGitRepo = it
-                                settings.logGitRepo = it
-                            },
-                            label = { Text("비공개 레포 (owner/repo)") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = logGitToken,
-                            onValueChange = {
-                                logGitToken = it
-                                settings.logGitToken = it
-                            },
-                            label = { Text("GitHub PAT (기기 로컬 저장)") },
-                            visualTransformation = PasswordVisualTransformation(),
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        Button(
-                            enabled = !logExportBusy && logGitRepo.isNotBlank() && logGitToken.isNotBlank(),
-                            onClick = {
-                                scope.launch {
-                                    logExportBusy = true
-                                    try {
-                                        val report = DiagnosticExporter.buildReportJson(context, db, settings)
-                                        val path = DiagnosticExporter.uploadToPrivateGitHub(logGitRepo, logGitToken, report)
-                                        message = "☁️ 비공개 깃 업로드 완료! ($logGitRepo / $path)"
-                                    } catch (e: Exception) {
-                                        message = e.message ?: "비공개 깃 업로드 실패"
-                                    } finally {
-                                        logExportBusy = false
+                    if (advancedExpanded) {
+                        HorizontalDivider()
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("마이크 거리 · 인식 품질 · 화자 필터", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "먼 목소리 차단 (최소 음량 ${"%.3f".format(minMicRms)} · 높을수록 가까운 목소리만 수집)",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            Slider(
+                                value = minMicRms,
+                                onValueChange = { minMicRms = it },
+                                onValueChangeFinished = { settings.minMicRms = minMicRms },
+                                valueRange = 0.003f..0.050f,
+                            )
+                            Text(
+                                "최소 인식 점수 ${"%.2f".format(minRecScore)} (파편·반복·저신뢰 인식 제외)",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            Slider(
+                                value = minRecScore,
+                                onValueChange = { minRecScore = it },
+                                onValueChangeFinished = { settings.minRecognitionScore = minRecScore },
+                                valueRange = 0.35f..0.85f,
+                            )
+                            ToggleRow(
+                                title = "🎧 블루투스 이어폰·외장 마이크 우선 수음",
+                                subtitle = "버즈·에어팟·USB-C 마이크 연결 시 입에 가까운 외장 마이크로 우선 수집 (즉시 반영)",
+                                checked = preferExternalMic,
+                            ) { on ->
+                                if (on) {
+                                    withBluetoothPermission {
+                                        preferExternalMic = true
+                                        settings.preferExternalMic = true
+                                        if (micActive) {
+                                            CaptureService.restartMicIfActive(context)
+                                            message = "블루투스/외장 마이크 경로로 즉시 재연결했습니다."
+                                        }
+                                    }
+                                } else {
+                                    preferExternalMic = false
+                                    settings.preferExternalMic = false
+                                    if (micActive) {
+                                        CaptureService.restartMicIfActive(context)
+                                        message = "내장 마이크 경로로 즉시 전환했습니다."
                                     }
                                 }
-                            },
-                        ) {
-                            if (logExportBusy) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.onPrimary,
-                                )
-                                Spacer(Modifier.size(8.dp))
-                                Text("업로드 중…")
+                            }
+                            ToggleRow(
+                                title = "강한 수음 부스트 (최대 8.5배 증폭)",
+                                subtitle = "폰을 책상에 두고 쓸 때 작은 목소리를 더 크게 보정 (기본 6배 자동 레벨링 + 85Hz 잡음 제거는 상시 적용)",
+                                checked = micHighBoost,
+                            ) {
+                                micHighBoost = it
+                                settings.micHighBoost = it
+                            }
+                            HorizontalDivider()
+                            Text("🔔 상단 알림 설정", style = MaterialTheme.typography.titleSmall)
+                            ToggleRow(
+                                title = "상단 학습·패턴 알림 받기",
+                                subtitle = "새 패턴 정제 완료 알림 + 하루 1회 1분 퀴즈 미리보기 (수집 중 상단바에서 일시중지/지금 정제/중지 제어 가능)",
+                                checked = notificationsEnabled,
+                            ) { on ->
+                                if (on) {
+                                    withNotifPermission {
+                                        notificationsEnabled = true
+                                        settings.notificationsEnabled = true
+                                    }
+                                } else {
+                                    notificationsEnabled = false
+                                    settings.notificationsEnabled = false
+                                }
+                            }
+                            OutlinedButton(onClick = {
+                                withNotifPermission {
+                                    scope.launch {
+                                        val sample = DailyDeckManager.loadOrCreateToday(db).randomOrNull()?.pattern
+                                        val posted = StudyNotifications.notifyDailyQuiz(
+                                            context = context,
+                                            sample = sample,
+                                            streakDays = settings.activeStreakDays(),
+                                            ignoreEnabledFlag = true,
+                                        )
+                                        message = if (posted) {
+                                            "상단 알림을 보냈어요! 알림창을 내려 확인해 보세요."
+                                        } else {
+                                            "알림 권한이 꺼져 있어 알림을 표시하지 못했습니다."
+                                        }
+                                    }
+                                }
+                            }) { Text("🔔 상단 퀴즈 알림 테스트") }
+                            HorizontalDivider()
+                            ToggleRow("내 목소리만 남기기", "마이크 수집 시 내 목소리만 저장 (목소리 등록 필요)", meOnly) {
+                                meOnly = it
+                                settings.meOnly = it
+                            }
+                            Text(
+                                if (hasVoiceprint) "목소리 등록됨" else "목소리 미등록 (마이크 소리는 모두 '나'로 기록됩니다)",
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                            if (enrollState.inProgress) {
+                                Text("10초 동안 평소처럼 계속 말해주세요…")
+                                LinearProgressIndicator(progress = { enrollState.progress }, modifier = Modifier.fillMaxWidth())
                             } else {
-                                Text("☁️ 비공개 깃에 로그 업로드")
+                                OutlinedButton(
+                                    enabled = voiceEnrollReady,
+                                    onClick = {
+                                        message = null
+                                        withMic { VoiceEnrollment.start(context, seconds = 10) }
+                                    },
+                                ) { Text(if (hasVoiceprint) "목소리 다시 등록" else "내 목소리 등록 (10초)") }
+                                Text(
+                                    if (!voiceEnrollReady) {
+                                        "음성 모델을 먼저 내려받으면 목소리를 등록할 수 있습니다."
+                                    } else if (micActive) {
+                                        "수집 중에도 바로 등록할 수 있어요 (10초간 마이크 수집 자동 일시중지 후 재개)"
+                                    } else {
+                                        "언제든 내 목소리를 다시 등록해 화자 판별 정확도를 높일 수 있어요."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                            Text("화자 판별 기준 ${"%.2f".format(threshold)} (높을수록 엄격)", style = MaterialTheme.typography.bodySmall)
+                            Slider(
+                                value = threshold,
+                                onValueChange = { threshold = it },
+                                onValueChangeFinished = { settings.speakerThreshold = threshold },
+                                valueRange = 0.3f..0.8f,
+                            )
+                        }
+
+                        HorizontalDivider()
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("🧪 테스트 로그 수집 · 내보내기", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "최근 수집 문장(최대 50개) + 패턴(최대 25개) + 오디오/AI 설정을 JSON으로 묶어 품질 점검에 활용합니다. (오디오 파일 없음)",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedButton(
+                                    enabled = !logExportBusy,
+                                    onClick = {
+                                        scope.launch {
+                                            logExportBusy = true
+                                            try {
+                                                val report = DiagnosticExporter.buildReportJson(context, db, settings)
+                                                val cm = context.getSystemService(ClipboardManager::class.java)
+                                                cm?.setPrimaryClip(ClipData.newPlainText("EchoLingo Diagnostic Report", report))
+                                                message = "📋 진단 리포트를 클립보드에 복사했어요! 채팅에 붙여넣어 품질 점검을 받으세요."
+                                            } catch (e: Exception) {
+                                                message = "리포트 복사 실패: ${e.message ?: e.toString()}"
+                                            } finally {
+                                                logExportBusy = false
+                                            }
+                                        }
+                                    },
+                                ) { Text("📋 리포트 복사") }
+                                OutlinedButton(
+                                    enabled = !logExportBusy,
+                                    onClick = {
+                                        scope.launch {
+                                            logExportBusy = true
+                                            try {
+                                                val report = DiagnosticExporter.buildReportJson(context, db, settings)
+                                                val send = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/plain"
+                                                    putExtra(Intent.EXTRA_SUBJECT, "EchoLingo 진단 리포트 (v$versionName)")
+                                                    putExtra(Intent.EXTRA_TEXT, report)
+                                                }
+                                                context.startActivity(Intent.createChooser(send, "EchoLingo 진단 리포트 공유"))
+                                            } catch (e: Exception) {
+                                                message = "리포트 공유 실패: ${e.message ?: e.toString()}"
+                                            } finally {
+                                                logExportBusy = false
+                                            }
+                                        }
+                                    },
+                                ) { Text("📤 공유하기") }
+                            }
+
+                            TextButton(
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                                onClick = { showGitUploadFields = !showGitUploadFields },
+                            ) {
+                                Text(
+                                    if (showGitUploadFields) "☁️ 비공개 GitHub 업로드 접기 ▲" else "☁️ 비공개 GitHub 레포로 바로 올리기 ▼",
+                                )
+                            }
+
+                            if (showGitUploadFields) {
+                                Text(
+                                    "개인 말소리 보호를 위해 반드시 비공개 레포(예: jacob-cha-builder/echolingo-logs)와 본인 Fine-grained PAT(Contents: Read & Write)만 입력하세요. 토큰은 이 기기에만 저장됩니다.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                OutlinedTextField(
+                                    value = logGitRepo,
+                                    onValueChange = {
+                                        logGitRepo = it
+                                        settings.logGitRepo = it
+                                    },
+                                    label = { Text("비공개 레포 (owner/repo)") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                OutlinedTextField(
+                                    value = logGitToken,
+                                    onValueChange = {
+                                        logGitToken = it
+                                        settings.logGitToken = it
+                                    },
+                                    label = { Text("GitHub PAT (기기 로컬 저장)") },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Button(
+                                    enabled = !logExportBusy && logGitRepo.isNotBlank() && logGitToken.isNotBlank(),
+                                    onClick = {
+                                        scope.launch {
+                                            logExportBusy = true
+                                            try {
+                                                val report = DiagnosticExporter.buildReportJson(context, db, settings)
+                                                val path = DiagnosticExporter.uploadToPrivateGitHub(logGitRepo, logGitToken, report)
+                                                message = "☁️ 비공개 깃 업로드 완료! ($logGitRepo / $path)"
+                                            } catch (e: Exception) {
+                                                message = e.message ?: "비공개 깃 업로드 실패"
+                                            } finally {
+                                                logExportBusy = false
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    if (logExportBusy) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.onPrimary,
+                                        )
+                                        Spacer(Modifier.size(8.dp))
+                                        Text("업로드 중…")
+                                    } else {
+                                        Text("☁️ 비공개 깃에 로그 업로드")
+                                    }
+                                }
                             }
                         }
                     }

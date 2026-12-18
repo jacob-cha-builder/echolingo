@@ -797,9 +797,12 @@ class CaptureService : LifecycleService() {
             }
 
             asrLock.withLock {
-                // Optional software neural speech denoiser (GTCRN / DPDFNet4 — runs AFTER raw MIC capture, never affects AGC).
+                // Optional software neural speech denoiser (GTCRN / DPDFNet4 — runs AFTER raw capture, never affects AGC).
                 val denoiserMode = settings.denoiserMode
-                val speechSamples = if (!fromMedia && denoiserMode != com.jacob.echolingo.data.DenoiserMode.OFF && Models.denoiserReady(this, denoiserMode)) {
+                val shouldDenoise = denoiserMode != com.jacob.echolingo.data.DenoiserMode.OFF &&
+                    Models.denoiserReady(this, denoiserMode) &&
+                    (!fromMedia || settings.denoiseMedia)
+                val speechSamples = if (shouldDenoise) {
                     engine.denoise(samples, denoiserMode)
                 } else {
                     samples

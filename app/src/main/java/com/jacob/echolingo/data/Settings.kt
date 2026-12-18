@@ -109,6 +109,11 @@ class Settings(context: Context) {
                 .apply()
         }
 
+    // Opt-in software neural speech denoiser applied to phone media (YouTube BGM suppression, default OFF).
+    var denoiseMedia: Boolean
+        get() = prefs.getBoolean("denoise_media", false)
+        set(v) = prefs.edit().putBoolean("denoise_media", v).apply()
+
     // Opt-in Bluetooth earbuds / USB-C external mic priority routing (default OFF per audio guardrail).
     var preferExternalMic: Boolean
         get() = prefs.getBoolean("prefer_external_mic", false)

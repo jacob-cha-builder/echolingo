@@ -183,6 +183,9 @@ interface UtteranceDao {
     @Query("UPDATE utterances SET text = :text WHERE id = :id")
     suspend fun updateText(id: Long, text: String)
 
+    @Query("UPDATE utterances SET text = :text, processed = 0, attempts = 0 WHERE id = :id")
+    suspend fun updateTextAndRequeue(id: Long, text: String)
+
     @Query("DELETE FROM utterances WHERE id = :id")
     suspend fun delete(id: Long)
 
@@ -206,6 +209,9 @@ interface PatternDao {
 
     @Delete
     suspend fun delete(p: Pattern)
+
+    @Query("DELETE FROM patterns")
+    suspend fun deleteAll(): Int
 
     @Query("SELECT * FROM patterns ORDER BY frequency DESC, createdAt DESC")
     fun all(): Flow<List<Pattern>>
@@ -251,6 +257,9 @@ interface DailyDeckDao {
 
     @Query("DELETE FROM daily_deck WHERE dateKey = :dateKey")
     suspend fun clearDate(dateKey: String)
+
+    @Query("DELETE FROM daily_deck")
+    suspend fun clearAll()
 }
 
 @Dao
@@ -269,6 +278,9 @@ interface DailyTopicDao {
 
     @Query("DELETE FROM daily_topics WHERE dateKey != :keepDateKey")
     suspend fun pruneOld(keepDateKey: String)
+
+    @Query("DELETE FROM daily_topics")
+    suspend fun clearAll()
 }
 
 /** Ensures today's 10-pattern practice deck is cached in DB (0ms load on ReviewScreen). */
