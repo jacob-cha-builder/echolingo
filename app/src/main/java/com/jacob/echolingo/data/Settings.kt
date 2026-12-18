@@ -6,9 +6,9 @@ import com.jacob.echolingo.speech.SttModel
 import java.time.LocalDate
 
 enum class MicSourcePreset(val id: String, val label: String, val androidSource: Int, val description: String) {
-    MIC("mic", "기본 MIC (권장)", android.media.MediaRecorder.AudioSource.MIC, "안드로이드 기본 마이크 프리앰프 사용"),
-    VOICE_COMM("voice_comm", "통화용 (AEC·빔포밍)", android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION, "통화용 에코 제거·음성 선명도 DSP 사용 (기기에 따라 음량 차이 있음)"),
-    CAMCORDER("camcorder", "캠코더 (상단/원거리)", android.media.MediaRecorder.AudioSource.CAMCORDER, "폰을 책상에 두고 쓸 때 상단/원거리 마이크 우선"),
+    MIC("mic", "기본 마이크 (권장)", android.media.MediaRecorder.AudioSource.MIC, "스마트폰 기본 마이크 입력을 그대로 사용합니다"),
+    VOICE_COMM("voice_comm", "통화용 (울림 억제)", android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION, "통화용 울림 제거·음성 강조 처리 (기기에 따라 음량이 달라질 수 있음)"),
+    CAMCORDER("camcorder", "캠코더 (원거리)", android.media.MediaRecorder.AudioSource.CAMCORDER, "폰을 책상에 두고 쓸 때 상단·원거리 마이크를 우선합니다"),
     ;
 
     companion object {
@@ -17,9 +17,9 @@ enum class MicSourcePreset(val id: String, val label: String, val androidSource:
 }
 
 enum class DenoiserMode(val id: String, val label: String, val sizeHint: String, val description: String) {
-    OFF("off", "끄기", "", "기본 85Hz 잡음 제거 + RMS 자동 레벨링만 사용"),
-    GTCRN("gtcrn", "GTCRN (초경량)", "0.5MB", "매우 가볍고 빠른 AI 소음 제거"),
-    DPDFNET4("dpdfnet4", "DPDFNet4 (강력)", "11.2MB", "방 울림(잔향)·배경 소음 강력 제거 · 먼 수음에 추천"),
+    OFF("off", "끄기", "", "기본 저주파 잡음 제거와 자동 음량 보정만 사용합니다"),
+    GTCRN("gtcrn", "GTCRN (가벼움)", "0.5MB", "매우 가볍고 빠르게 주변 소음을 줄입니다"),
+    DPDFNET4("dpdfnet4", "DPDFNet4 (강력)", "11.2MB", "방 울림과 배경 소음을 강하게 줄입니다 (멀리서 말할 때 추천)"),
     ;
 
     companion object {
@@ -28,8 +28,8 @@ enum class DenoiserMode(val id: String, val label: String, val sizeHint: String,
 }
 
 enum class PracticeDifficulty(val id: String, val label: String, val hint: String) {
-    EASY("easy", "🌱 입문", "청크 블록·힌트 자동 표시·여유 시간"),
-    NORMAL("normal", "🌿 중급", "단어 블록·함정 1개·표준 60초"),
+    EASY("easy", "🌱 입문", "쉬운 묶음 조각·힌트 자동 표시·여유 시간"),
+    NORMAL("normal", "🌿 중급", "단어 조각·함정 1개·표준 60초"),
     HARD("hard", "🔥 고급", "긴 문장 우선·함정 3개·힌트 숨김·45초 1.5배"),
     ;
 

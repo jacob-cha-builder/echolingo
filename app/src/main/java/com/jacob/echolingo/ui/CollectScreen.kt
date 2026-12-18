@@ -306,7 +306,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "현재 저장된 한국어 문장 총 ${totalUtterances}개 (패턴화 대기 ${pending}개)를 삭제할까요?\n이미 만들어진 영어 패턴은 그대로 유지됩니다.",
+                        "현재 저장된 한국어 문장 총 ${totalUtterances}개 (대기 ${pending}개)를 삭제할까요?\n이미 만들어진 영어 패턴은 그대로 유지됩니다.",
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     if (pending in 1 until totalUtterances) {
@@ -315,7 +315,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                 showClearUtterancesDialog = false
                                 scope.launch {
                                     val removed = db.utterances().deleteAllUnprocessed()
-                                    message = "패턴화 대기 문장 ${removed}개를 삭제했어요."
+                                    message = "대기 중인 문장 ${removed}개를 삭제했어요."
                                 }
                             },
                             modifier = Modifier.fillMaxWidth(),
@@ -367,12 +367,12 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                 editingUtterance = null
                                 scope.launch {
                                     db.utterances().updateTextAndRequeue(target.id, updated)
-                                    message = "문장을 수정하고 패턴화 대기열에 다시 넣었어요."
+                                    message = "문장을 수정하고 영어 패턴 대기열에 다시 넣었어요."
                                 }
                             },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("저장 후 다시 패턴화 대기")
+                            Text("저장 후 영어 패턴 다시 만들기")
                         }
                     }
                 }
@@ -616,14 +616,14 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
             HorizontalDivider()
             OutlinedCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("오늘의 패턴 만들기", style = MaterialTheme.typography.titleMedium)
+                    Text("오늘의 영어 패턴 만들기", style = MaterialTheme.typography.titleMedium)
                     val autoRefineBadge = if (localChargingOnly) {
-                        "🔋 충전 중일 때만 30분 자동 정제"
+                        "🔋 충전 중일 때만 30분마다 자동 정리"
                     } else {
-                        "⚡ 배터리 사용 중에도 30분 자동 정제"
+                        "⚡ 배터리 사용 중에도 30분마다 자동 정리"
                     }
                     Text(
-                        "대기 문장 ${pending}개 · $autoRefineBadge · 반복 표현 우선 추출",
+                        "대기 문장 ${pending}개 · $autoRefineBadge · 자주 쓰는 표현 우선",
                         style = MaterialTheme.typography.bodySmall,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -641,9 +641,9 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                     color = MaterialTheme.colorScheme.onSurface,
                                 )
                                 Spacer(Modifier.size(8.dp))
-                                Text("패턴화 중…")
+                                Text("만드는 중…")
                             } else {
-                                Text("지금 패턴화")
+                                Text("지금 패턴 만들기")
                             }
                         }
                         OutlinedButton(
@@ -652,18 +652,18 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                 scope.launch {
                                     val removed = PatternWorker.purgeNoise(context)
                                     message = if (removed > 0) {
-                                        "짧거나 의미 없는 문장 ${removed}개를 정리했어요."
+                                        "짧거나 쓸모없는 문장 ${removed}개를 정리했어요."
                                     } else {
-                                        "정리할 잡음 문장이 없어요."
+                                        "정리할 쓸모없는 문장이 없어요."
                                     }
                                 }
                             },
-                        ) { Text("잡음 정리") }
+                        ) { Text("쓸모없는 문장 정리") }
                     }
 
                     if (patternRunning) {
                         val stageText = buildString {
-                            append(patternProgress.stage.ifBlank { "로컬 AI 준비 중…" })
+                            append(patternProgress.stage.ifBlank { "기기 내 AI 준비 중…" })
                             if (!llmBusyStatus.isNullOrBlank()) {
                                 append(" · ")
                                 append(llmBusyStatus)
@@ -676,7 +676,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                 modifier = Modifier.fillMaxWidth(),
                             )
                             Text(
-                                "진행 ${patternProgress.done}/${patternProgress.total} · 한국어 정제 ${patternProgress.cleanedKo} · 잡음 삭제 ${patternProgress.cleanedNoise} · 새 패턴 ${patternProgress.added} · 반복 강화 ${patternProgress.boosted}",
+                                "진행 ${patternProgress.done}/${patternProgress.total} · 한국어 다듬기 ${patternProgress.cleanedKo} · 삭제 ${patternProgress.cleanedNoise} · 새 패턴 ${patternProgress.added} · 반복 강화 ${patternProgress.boosted}",
                                 style = MaterialTheme.typography.labelSmall,
                             )
                         } else {
@@ -692,7 +692,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                     val cleanedKo = info.outputData.getInt(PatternWorker.KEY_CLEANED_KO, 0)
                                     buildString {
                                         append("완료: 새 패턴 ${added}개")
-                                        if (cleanedKo > 0) append(" · 한국어 클리닝 ${cleanedKo}개")
+                                        if (cleanedKo > 0) append(" · 한국어 다듬기 ${cleanedKo}개")
                                         if (boosted > 0) append(" · 반복 강화 ${boosted}개")
                                         if (cleaned > 0) append(" · 잡음 ${cleaned}개 삭제")
                                     }
@@ -720,7 +720,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                     style = MaterialTheme.typography.titleMedium,
                 )
                 if (patternRunning) {
-                    Text("🔒 패턴화 중 삭제 잠금", style = MaterialTheme.typography.labelSmall)
+                    Text("🔒 패턴 만드는 중 삭제 잠금", style = MaterialTheme.typography.labelSmall)
                 } else if (totalUtterances > 0) {
                     TextButton(
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
@@ -757,7 +757,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                     createdAt = System.currentTimeMillis(),
                                 ),
                             )
-                            message = "한국어 문장을 직접 추가했어요. '지금 패턴화'로 바로 영어로 만들 수 있어요."
+                            message = "한국어 문장을 직접 추가했어요. '지금 패턴 만들기'로 바로 영어로 만들 수 있어요."
                         }
                     },
                 ) { Text("추가") }
@@ -803,8 +803,8 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                         Text("$tag ${u.text}", style = MaterialTheme.typography.bodyMedium)
                                         Text(
                                             formattedTime + when {
-                                                u.processed -> " · 패턴화됨"
-                                                patternRunning -> " · 패턴화 중…"
+                                                u.processed -> " · 패턴 생성 완료"
+                                                patternRunning -> " · 패턴 만드는 중…"
                                                 else -> " · 탭해서 수정"
                                             },
                                             style = MaterialTheme.typography.labelSmall,
@@ -857,7 +857,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                     if (modelsExpanded) {
                         HorizontalDivider()
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("온디바이스 AI 모델 (LiteRT-LM)", style = MaterialTheme.typography.titleSmall)
+                            Text("영어 생성 AI 모델 (기기 내 실행)", style = MaterialTheme.typography.titleSmall)
                             LocalLlmSelector(
                                 selected = selectedLocalPreset,
                                 ready = localLlmReady,
@@ -913,7 +913,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
 
                         HorizontalDivider()
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("음성 인식 모델 (STT)", style = MaterialTheme.typography.titleSmall)
+                            Text("음성 받아쓰기 모델", style = MaterialTheme.typography.titleSmall)
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -972,7 +972,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                             }
                             if (!sttModel.isBuiltIn) {
                                 HorizontalDivider()
-                                Text("🎙 마이크 입력 소스 (온디바이스 STT 전용)", style = MaterialTheme.typography.titleSmall)
+                                Text("🎙 마이크 수음 방식 (오프라인 모델 전용)", style = MaterialTheme.typography.titleSmall)
                                 FlowRow(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -995,7 +995,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                 Text(micSourcePreset.description, style = MaterialTheme.typography.bodySmall)
                             }
                             HorizontalDivider()
-                            Text("✨ AI 노이즈·울림 제거 (소프트웨어 후처리)", style = MaterialTheme.typography.titleSmall)
+                            Text("✨ AI 주변 소음·울림 줄이기", style = MaterialTheme.typography.titleSmall)
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -1174,9 +1174,9 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(Modifier.weight(1f)) {
-                            Text("⚙️ 고급 오디오 · 알림 · 화자 · 테스트 로그", style = MaterialTheme.typography.titleMedium)
+                            Text("⚙️ 고급 소리 · 알림 · 내 목소리 · 진단 로그", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "블루투스 · 먼 목소리 차단 · 상단 알림 · 내 목소리 등록 · 진단 리포트",
+                                "블루투스 · 작은 소리 무시 · 상단 알림 · 내 목소리 등록 · 진단 리포트",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -1187,9 +1187,9 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                     if (advancedExpanded) {
                         HorizontalDivider()
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("마이크 거리 · 인식 품질 · 화자 필터", style = MaterialTheme.typography.titleSmall)
+                            Text("마이크 감도 · 오인식 차단 · 내 목소리 구분", style = MaterialTheme.typography.titleSmall)
                             Text(
-                                "먼 목소리 차단 (최소 음량 ${"%.3f".format(minMicRms)} · 높을수록 가까운 목소리만 수집)",
+                                "작은·먼 소리 무시 기준 (${"%.3f".format(minMicRms)} · 높을수록 가까운 목소리만 수집)",
                                 style = MaterialTheme.typography.bodySmall,
                             )
                             Slider(
@@ -1199,7 +1199,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                 valueRange = 0.003f..0.050f,
                             )
                             Text(
-                                "최소 인식 점수 ${"%.2f".format(minRecScore)} (파편·반복·저신뢰 인식 제외)",
+                                "오인식 차단 강도 (${"%.2f".format(minRecScore)} · 깨지거나 반복된 문장 제외)",
                                 style = MaterialTheme.typography.bodySmall,
                             )
                             Slider(
@@ -1305,7 +1305,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                             }
-                            Text("화자 판별 기준 ${"%.2f".format(threshold)} (높을수록 엄격)", style = MaterialTheme.typography.bodySmall)
+                            Text("내 목소리 일치 기준 ${"%.2f".format(threshold)} (높을수록 엄격)", style = MaterialTheme.typography.bodySmall)
                             Slider(
                                 value = threshold,
                                 onValueChange = { threshold = it },
@@ -1519,31 +1519,31 @@ private fun LocalLlmSelector(
             LinearProgressIndicator(progress = { downloadProgress }, modifier = Modifier.fillMaxWidth())
             OutlinedButton(onClick = onCancelDownload) { Text("다운로드 취소") }
         } else if (!ready) {
-            InfoCard("완전 오프라인으로 패턴화합니다. 용량이 크므로 Wi-Fi에서 다운로드하세요 (${selected.sizeHint}).")
+            InfoCard("인터넷 없이 기기 안에서 영어 패턴을 만듭니다. 용량이 크므로 Wi-Fi에서 내려받으세요 (${selected.sizeHint}).")
             Button(onClick = onDownload) { Text("${selected.displayName} 내려받기 (${selected.sizeHint})") }
         } else {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("✓ 설치됨 (${selected.fileName})", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                TextButton(onClick = onUnloadRam) { Text("RAM 비우기") }
+                TextButton(onClick = onUnloadRam) { Text("메모리 비우기") }
                 TextButton(onClick = onDelete) { Text("삭제") }
             }
         }
 
         ToggleRow(
             title = "GPU 가속 사용",
-            subtitle = "빠른 추론 (미지원 기기에서는 CPU로 자동 전환)",
+            subtitle = "빠르게 영어 생성 (미지원 기기에서는 CPU로 자동 전환)",
             checked = useGpu,
             onChange = onToggleGpu,
         )
         ToggleRow(
-            title = "로컬 패턴화에 폰 소리(유튜브 등) 포함",
-            subtitle = "끄면 내 목소리([me]) 위주로만 패턴을 추출합니다",
+            title = "유튜브·폰 소리도 영어 패턴에 포함",
+            subtitle = "끄면 내 목소리 위주로만 영어 패턴을 만듭니다",
             checked = includeMedia,
             onChange = onToggleIncludeMedia,
         )
         ToggleRow(
-            title = "30분 자동 정제는 충전 중일 때만 실행",
-            subtitle = "끄면 배터리 사용 중에도 30분마다 자동으로 패턴을 정리합니다",
+            title = "30분마다 자동 정리는 충전 중일 때만",
+            subtitle = "끄면 배터리 사용 중에도 30분마다 자동으로 영어 패턴을 만듭니다",
             checked = chargingOnly,
             onChange = onToggleChargingOnly,
         )

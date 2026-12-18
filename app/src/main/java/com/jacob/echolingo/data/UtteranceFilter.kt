@@ -13,12 +13,18 @@ object UtteranceFilter {
     private val MULTI_SPACE = Regex("""\s+""")
     private val NON_WORD_KO_EN = Regex("""[^가-힣a-zA-Z0-9\s]""")
     private val LONE_JAMO_REGEX = Regex("""[ㄱ-ㅎㅏ-ㅣ]""")
-    private val FOREIGN_CJK_REGEX = Regex("""[\u4E00-\u9FFF\u3040-\u30FF]""")
+    private val FOREIGN_SCRIPT_REGEX = Regex("""[\u4E00-\u9FFF\u3040-\u30FF\u0400-\u04FF\u0600-\u06FF\u0E00-\u0E7F]""")
+    private val URL_OR_TECH_NOISE_REGEX = Regex("""(https?://|www\.|@\w+|\b\d{1,2}:\d{2}\b)""", RegexOption.IGNORE_CASE)
     private val REPEATED_CHAR = Regex("""^(.)\1{2,}$""")
     private val REPEATED_BIGRAM_LOOP = Regex("""(.{2,4})\1{2,}""")
+    private val TRIPLE_SYLLABLE_REGEX = Regex("""([가-힣])\1{2,}""")
     private val TERMINAL_PUNCT_REGEX = Regex("""[.!?。]+$""")
     private val WHISPER_PHANTOM_REGEX = Regex(
-        """^(시청\s*해\s*주셔서\s*감사합니다|구독과?\s*좋아요|좋아요와?\s*구독|MBC\s*뉴스|KBS\s*뉴스|SBS\s*뉴스|YTN\s*뉴스|한글\s*자막|자막\s*제공|이\s*영상은|thank\s+you\s+for\s+watching|please\s+subscribe)[.!?\s]*$""",
+        """^(시청\s*해\s*주셔서\s*감사합니다|구독과?\s*좋아요|좋아요와?\s*구독|알림\s*설정|댓글\s*남겨|고정\s*댓글|더보기란|MBC\s*뉴스|KBS\s*뉴스|SBS\s*뉴스|YTN\s*뉴스|JTBC\s*뉴스|한글\s*자막|자막\s*제공|이\s*영상은|유료\s*광고|다음\s*영상에서|thank\s+you\s+for\s+watching|please\s+subscribe|like\s+and\s+subscribe)[.!?\s]*$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val BROADCAST_BOILERPLATE_REGEX = Regex(
+        """(구독과?\s*좋아요|좋아요와?\s*구독|알림\s*설정\s*(?:부탁|눌러)|고정\s*댓글|더보기란|시청\s*해\s*주셔서\s*감사|자막\s*제공\s*배달|유료\s*광고를?\s*포함|MBC\s*뉴스|KBS\s*뉴스|SBS\s*뉴스|YTN\s*뉴스|JTBC\s*뉴스)""",
         RegexOption.IGNORE_CASE,
     )
     private val FILLER_ONLY = Regex(
@@ -143,9 +149,12 @@ object UtteranceFilter {
     ): RecognitionScore {
         val cleaned = text.replace(MULTI_SPACE, " ").trim()
         if (cleaned.isEmpty()) return RecognitionScore(0f, "빈 인식")
-        if (WHISPER_PHANTOM_REGEX.matches(cleaned)) return RecognitionScore(0.10f, "유튜브 자막 환각")
+        if (WHISPER_PHANTOM_REGEX.matches(cleaned) || BROADCAST_BOILERPLATE_REGEX.containsMatchIn(cleaned)) {
+            return RecognitionScore(0.10f, "유튜브·방송 멘트 제외")
+        }
         if (LONE_JAMO_REGEX.containsMatchIn(cleaned)) return RecognitionScore(0.15f, "자모 깨짐")
-        if (FOREIGN_CJK_REGEX.containsMatchIn(cleaned)) return RecognitionScore(0.15f, "외국어 오인식")
+        if (FOREIGN_SCRIPT_REGEX.containsMatchIn(cleaned)) return RecognitionScore(0.15f, "외국어 오인식")
+        if (URL_OR_TECH_NOISE_REGEX.containsMatchIn(cleaned)) return RecognitionScore(0.15f, "링크·기호 잡음")
 
         val stripped = cleaned.replace(NON_WORD_KO_EN, "").replace(MULTI_SPACE, " ").trim()
         val compact = stripped.replace(" ", "")
@@ -374,13 +383,15 @@ object UtteranceFilter {
         return s.replace(MULTI_SPACE, " ").trim()
     }
 
-    /** Strict gate for post-LLM repaired Korean (must have zero lone jamo / foreign CJK). */
+    /** Strict gate for post-LLM repaired Korean (must have zero lone jamo / foreign scripts / boilerplate). */
     fun isCleanKorean(text: String): Boolean {
         val cleaned = text.replace(MULTI_SPACE, " ").trim()
         if (cleaned.isEmpty()) return false
         if (LONE_JAMO_REGEX.containsMatchIn(cleaned)) return false
-        if (FOREIGN_CJK_REGEX.containsMatchIn(cleaned)) return false
-        if (WHISPER_PHANTOM_REGEX.matches(cleaned)) return false
+        if (FOREIGN_SCRIPT_REGEX.containsMatchIn(cleaned)) return false
+        if (URL_OR_TECH_NOISE_REGEX.containsMatchIn(cleaned)) return false
+        if (WHISPER_PHANTOM_REGEX.matches(cleaned) || BROADCAST_BOILERPLATE_REGEX.containsMatchIn(cleaned)) return false
+        if (TRIPLE_SYLLABLE_REGEX.containsMatchIn(cleaned)) return false
         return isMeaningful(cleaned)
     }
 
@@ -388,17 +399,22 @@ object UtteranceFilter {
     fun isMeaningful(raw: String): Boolean {
         val cleaned = raw.replace(MULTI_SPACE, " ").trim()
         if (cleaned.isEmpty()) return false
-        if (WHISPER_PHANTOM_REGEX.matches(cleaned)) return false
-        if (FOREIGN_CJK_REGEX.containsMatchIn(cleaned)) return false
+        if (WHISPER_PHANTOM_REGEX.matches(cleaned) || BROADCAST_BOILERPLATE_REGEX.containsMatchIn(cleaned)) return false
+        if (FOREIGN_SCRIPT_REGEX.containsMatchIn(cleaned)) return false
+        if (URL_OR_TECH_NOISE_REGEX.containsMatchIn(cleaned)) return false
 
         val loneJamoCount = LONE_JAMO_REGEX.findAll(cleaned).count()
         val stripped = cleaned.replace(NON_WORD_KO_EN, "").replace(MULTI_SPACE, " ").trim()
         val compact = stripped.replace(" ", "")
         if (compact.length < 6) return false
+        // Must contain actual Korean or alphabetic letters (drop pure numbers/codes).
+        val letterCount = compact.count { it in '가'..'힣' || it in 'a'..'z' || it in 'A'..'Z' }
+        if (letterCount < 5 || letterCount * 2 < compact.length) return false
         // Allow at most 1 salvageable stray jamo (e.g. "ㅅ시간장") for LLM repair; drop heavier corruption.
         if (loneJamoCount >= 2 || (loneJamoCount == 1 && compact.length < 7)) return false
         if (REPEATED_CHAR.matches(compact)) return false
         if (REPEATED_BIGRAM_LOOP.containsMatchIn(compact)) return false
+        if (TRIPLE_SYLLABLE_REGEX.containsMatchIn(compact)) return false
         if (FILLER_ONLY.matches(compact)) return false
 
         // Drop utterances where every token is just a filler word or 1-char grunt.

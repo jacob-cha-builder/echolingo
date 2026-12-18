@@ -200,7 +200,7 @@ class CaptureService : LifecycleService() {
             }
             ACTION_REFINE_NOW -> {
                 PatternWorker.runNow(this)
-                _status.value = "🧩 상단 알림에서 패턴 정제 시작됨"
+                _status.value = "🧩 상단 알림에서 영어 패턴 만들기 시작됨"
                 updateForegroundNotification()
                 return stickyReturnPolicy(settings)
             }
@@ -272,7 +272,7 @@ class CaptureService : LifecycleService() {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(willHaveMic, willHaveMedia), types)
         } catch (e: Exception) {
             stoppedWithError = true
-            _status.value = "포그라운드 서비스 시작 오류: ${e.message ?: e.toString()}"
+            _status.value = "백그라운드 수집 시작 오류: ${e.message ?: e.toString()}"
             if (!_micActive.value && playbackJob == null) stopSelf()
             return START_NOT_STICKY
         }
@@ -894,8 +894,9 @@ class CaptureService : LifecycleService() {
             val split = UtteranceFilter.splitCompletedSentences(combined)
 
             for (sentence in split.completed) {
-                if (UtteranceFilter.isMeaningful(sentence)) {
-                    toInsert.add(Utterance(text = sentence, source = source, lang = lang, createdAt = now))
+                val clean = UtteranceFilter.cleanKoreanSurface(sentence)
+                if (UtteranceFilter.isMeaningful(clean)) {
+                    toInsert.add(Utterance(text = clean, source = source, lang = lang, createdAt = now))
                 }
             }
 
@@ -905,8 +906,9 @@ class CaptureService : LifecycleService() {
                 tail.isEmpty() -> null
                 tailCompactLen >= 38 -> {
                     // Long enough clause without terminal ending: save immediately so nothing lags.
-                    if (UtteranceFilter.isMeaningful(tail)) {
-                        toInsert.add(Utterance(text = tail, source = source, lang = lang, createdAt = now))
+                    val cleanTail = UtteranceFilter.cleanKoreanSurface(tail)
+                    if (UtteranceFilter.isMeaningful(cleanTail)) {
+                        toInsert.add(Utterance(text = cleanTail, source = source, lang = lang, createdAt = now))
                     }
                     null
                 }
@@ -1105,7 +1107,7 @@ class CaptureService : LifecycleService() {
         if (withMic) {
             builder.addAction(0, if (userPaused) "▶ 재개" else "⏸ 일시중지", togglePausePi)
         }
-        builder.addAction(0, "🧩 지금 정제", refinePi)
+        builder.addAction(0, "🧩 패턴 만들기", refinePi)
         builder.addAction(0, "■ 중지", stopPi)
         return builder.build()
     }

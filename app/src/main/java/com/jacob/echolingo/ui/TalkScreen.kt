@@ -137,7 +137,7 @@ fun TalkScreen(db: AppDatabase, coach: Coach, speak: (String) -> Unit, state: Ta
 
         state.topic?.let { t ->
             if (state.fromCache) {
-                Text("⚡ 오늘 미리 캐싱된 질문 (즉시 로드)", style = MaterialTheme.typography.labelSmall)
+                Text("⚡ 오늘 준비된 질문 (바로 시작)", style = MaterialTheme.typography.labelSmall)
             }
             Text(t.questionEn, style = MaterialTheme.typography.headlineSmall)
             Text(t.questionKo, style = MaterialTheme.typography.bodyMedium)

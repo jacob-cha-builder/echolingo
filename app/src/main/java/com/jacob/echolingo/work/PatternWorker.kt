@@ -79,7 +79,7 @@ class PatternWorker(context: Context, params: WorkerParameters) : CoroutineWorke
 
         try {
             runLock.withLock {
-                _progress.value = PatternProgress(running = true, stage = "1단계 · 잡음 문장 1차 정리 중…")
+                _progress.value = PatternProgress(running = true, stage = "1단계 · 쓸모없는 문장 정리 중…")
 
                 // 1A) Purge deterministic meaningless/garbled utterances before spending any LLM compute.
                 cleanedNoise = purgeNoiseLocked(db)
@@ -110,7 +110,7 @@ class PatternWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                     val repeatTag = if (cluster.repeatCount > 1) " (반복 ×${cluster.repeatCount})" else ""
                     _progress.value = PatternProgress(
                         running = true,
-                        stage = "1단계 · 한국어 문장 클리닝 (${cleanDone + 1}/${clusters.size})$repeatTag",
+                        stage = "1단계 · 한국어 문장 다듬기 (${cleanDone + 1}/${clusters.size})$repeatTag",
                         done = cleanDone,
                         total = clusters.size * 2,
                         added = added,
@@ -151,7 +151,7 @@ class PatternWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                     val repeatTag = if (cluster.repeatCount > 1) " (반복 ×${cluster.repeatCount})" else ""
                     _progress.value = PatternProgress(
                         running = true,
-                        stage = "2단계 · 미국식 영어 패턴 추출 (${extractDone + 1}/${cleanedTargets.size})$repeatTag",
+                        stage = "2단계 · 미국식 영어 패턴 만들기 (${extractDone + 1}/${cleanedTargets.size})$repeatTag",
                         done = cleanDone + extractDone,
                         total = totalSteps,
                         added = added,
@@ -195,7 +195,7 @@ class PatternWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 // 4) Build/refresh today's 10-pattern deck (0ms) and pre-cache daily Talk topics while LLM is warm!
                 _progress.value = PatternProgress(
                     running = true,
-                    stage = "오늘의 10패턴·말하기 질문 캐싱 중…",
+                    stage = "오늘의 10패턴·말하기 질문 준비 중…",
                     done = cleanDone + extractDone,
                     total = totalSteps.coerceAtLeast(1),
                     added = added,

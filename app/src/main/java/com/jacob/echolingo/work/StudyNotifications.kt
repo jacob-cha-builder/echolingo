@@ -55,7 +55,7 @@ object StudyNotifications {
         val nm = context.getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_ID, "학습 · 새 패턴 알림", NotificationManager.IMPORTANCE_DEFAULT).apply {
-                description = "새로 정제된 영어 패턴 도착 및 오늘의 1분 복습 퀴즈 알림"
+                description = "새로 만든 영어 패턴 도착 및 오늘의 1분 복습 퀴즈 알림"
             },
         )
         return nm

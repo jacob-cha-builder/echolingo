@@ -27,14 +27,14 @@ enum class SttModel(
 ) {
     ANDROID_BUILTIN(
         id = "android_builtin",
-        label = "📱 폰 기본 음성인식 (추천 · 초고정확)",
-        description = "구글/삼성 내장 멀티마이크 STT 활용 · 용량 0MB · 배터리 최소 · 일상 한국어 최강 (마이크 전용)",
+        label = "📱 폰 기본 음성인식 (추천 · 가장 정확)",
+        description = "구글/삼성 내장 음성인식 활용 · 추가 용량 0MB · 배터리 절약 · 일상 한국어 가장 정확 (마이크 전용)",
         sizeHint = "0MB (내장)",
     ),
     WHISPER_TURBO(
         id = "whisper_turbo",
-        label = "Whisper Turbo (온디바이스 최강)",
-        description = "OpenAI Large-v3-Turbo 한국어 고정 · 오프라인/폰 소리 수집 겸용 최강",
+        label = "Whisper Turbo (오프라인 최강)",
+        description = "OpenAI Large-v3-Turbo 한국어 고정 · 오프라인·유튜브 소리 수집 겸용 최강",
         sizeHint = "약 1.0GB",
     ),
     WHISPER_SMALL(

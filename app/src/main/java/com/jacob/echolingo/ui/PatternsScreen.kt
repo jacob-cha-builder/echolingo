@@ -72,7 +72,7 @@ fun PatternsScreen(db: AppDatabase, coach: Coach, speak: (String) -> Unit) {
             title = { Text("영어 패턴 전체 삭제") },
             text = {
                 Text(
-                    "저장된 영어 패턴 ${patterns.size}개와 오늘의 연습 덱을 모두 비울까요?\n(수집된 한국어 문장은 그대로 남습니다.)",
+                    "저장된 영어 패턴 ${patterns.size}개와 오늘의 연습 목록을 모두 비울까요?\n(수집된 한국어 문장은 그대로 남습니다.)",
                     style = MaterialTheme.typography.bodyMedium,
                 )
             },
@@ -179,7 +179,7 @@ fun PatternsScreen(db: AppDatabase, coach: Coach, speak: (String) -> Unit) {
             }
         }
         if (patterns.isEmpty()) {
-            item { InfoCard("아직 패턴이 없어요. 수집 탭에서 말소리를 모은 뒤 패턴화를 실행하세요.") }
+            item { InfoCard("아직 패턴이 없어요. 수집 탭에서 말소리를 모은 뒤 '지금 패턴 만들기'를 눌러 보세요.") }
         } else if (filteredPatterns.isEmpty()) {
             item { InfoCard("'${searchQuery.trim()}'에 맞는 패턴이 없어요.") }
         }

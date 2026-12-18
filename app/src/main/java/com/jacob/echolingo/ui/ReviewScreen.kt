@@ -68,9 +68,9 @@ import kotlin.math.roundToInt
 
 private enum class PracticeMode(val label: String) {
     SPEAK("🎤 말하기"),
-    BUILDER("🧩 블록 조립"),
-    BLITZ("⚡ 스피드 챌린지"),
-    SHADOW("🎧 자동 쉐도잉"),
+    BUILDER("🧩 문장 조립"),
+    BLITZ("⚡ 스피드 퀴즈"),
+    SHADOW("🎧 듣고 따라하기"),
 }
 
 private data class WordChipItem(val id: Int, val text: String)
@@ -176,7 +176,7 @@ fun ReviewScreen(db: AppDatabase, settings: Settings, coach: Coach, speak: (Stri
             }
             cards.isEmpty() -> {
                 InfoCard(
-                    "아직 오늘의 패턴이 없어요.\n수집 탭에서 말소리를 모으고 '지금 패턴화'를 누르면 매일 10패턴이 캐싱되어 4가지 모드로 바로 연습할 수 있습니다.",
+                    "아직 오늘의 패턴이 없어요.\n수집 탭에서 말소리를 모으고 '지금 패턴 만들기'를 누르면 매일 10패턴이 준비되어 4가지 모드로 바로 연습할 수 있습니다.",
                 )
                 OutlinedButton(onClick = { scope.launch { loadToday() } }) { Text("새로고침") }
             }
@@ -662,10 +662,10 @@ private fun BlockBuilderMode(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("🧩 문장 블록 조립 (${(index % cards.size) + 1}/${cards.size})", style = MaterialTheme.typography.labelLarge)
+            Text("🧩 문장 조립 (${(index % cards.size) + 1}/${cards.size})", style = MaterialTheme.typography.labelLarge)
             Text(
                 when (difficulty) {
-                    PracticeDifficulty.EASY -> "청크 모드 · 첫 블록 제공"
+                    PracticeDifficulty.EASY -> "쉬운 묶음 · 첫 조각 제공"
                     PracticeDifficulty.NORMAL -> "함정 단어 1개 포함"
                     PracticeDifficulty.HARD -> "함정 단어 3개 · 힌트 없음"
                 },
@@ -1024,7 +1024,7 @@ private fun AutoShadowingMode(
         repeat(repeatCount) { r ->
             revealEn = difficulty != PracticeDifficulty.HARD || r == repeatCount - 1
             phase = if (!revealEn) {
-                "👂 블라인드 리스닝 · 귀로 듣고 따라 말하세요 (${r + 1}/${repeatCount})"
+                "👂 자막 없이 듣기 · 귀로 듣고 따라 말하세요 (${r + 1}/${repeatCount})"
             } else {
                 "🔊 듣고 크게 따라 말하세요 (${r + 1}/${repeatCount})"
             }
@@ -1040,7 +1040,7 @@ private fun AutoShadowingMode(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("🎧 핸즈프리 자동 쉐도잉 (${(index % cards.size) + 1}/${cards.size})", style = MaterialTheme.typography.labelLarge)
+        Text("🎧 자동 듣고 따라하기 (${(index % cards.size) + 1}/${cards.size})", style = MaterialTheme.typography.labelLarge)
         Text("걸어가거나 운전할 때 켜두면 오늘의 10패턴을 자동으로 반복 재생합니다.", style = MaterialTheme.typography.bodySmall)
 
         OutlinedCard(Modifier.fillMaxWidth()) {
@@ -1052,7 +1052,7 @@ private fun AutoShadowingMode(
                     Text(example.en, style = MaterialTheme.typography.titleLarge)
                     Text(current.pattern.template, style = MaterialTheme.typography.titleMedium)
                 } else {
-                    Text("🔒 고급 블라인드 모드: 귀로 먼저 듣고 따라 해보세요!", style = MaterialTheme.typography.bodySmall)
+                    Text("🔒 고급 자막 숨김 모드: 귀로 먼저 듣고 따라 해보세요!", style = MaterialTheme.typography.bodySmall)
                 }
             }
         }
@@ -1062,7 +1062,7 @@ private fun AutoShadowingMode(
                 colors = if (playing) ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary) else ButtonDefaults.buttonColors(),
                 onClick = { playing = !playing },
             ) {
-                Text(if (playing) "⏸ 일시정지" else "▶ 자동 쉐도잉 시작")
+                Text(if (playing) "⏸ 일시정지" else "▶ 자동 재생 시작")
             }
             OutlinedButton(onClick = {
                 revealEn = difficulty == PracticeDifficulty.EASY

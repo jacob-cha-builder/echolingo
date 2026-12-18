@@ -522,10 +522,11 @@ class Coach(private val context: Context, private val settings: Settings) {
             Your ONLY job BEFORE English translation:
             1. Fix phonetic STT typos, orphan Hangul jamo splits (e.g. "ㅅ시간장" -> "씨간장"), slurred endings (e.g. "마랄말이에요" -> "말란 말이에요"), spacing, and stammering/fillers into ONE clean, grammatical, natural everyday Korean sentence ("fixed_ko").
             2. Output {"ok":false} if:
-               - It is too garbled, cut off mid-thought, or nonsensical to be 90% sure of what was meant
-               - It is just random proper nouns, channel/video announcements, singing lyrics, or filler chatter with no useful conversational idea
+               - It contains weird/corrupted non-words, distorted phonetic jargon, or garbled syllables whose real meaning is uncertain
+               - It is cut off mid-thought or nonsensical to be 90% sure of what was meant
+               - It is just random proper nouns, brand/channel names, YouTube/ad callouts, singing lyrics, profanity, or filler chatter with no useful everyday conversational idea
                - You would have to guess or invent a meaning
-            Never leave stray jamo (ㄱ-ㅎ, ㅏ-ㅣ) or broken spelling in fixed_ko.
+            Never leave stray jamo (ㄱ-ㅎ, ㅏ-ㅣ), made-up words, or broken spelling in fixed_ko.
 
             Examples:
             Input: "아 근대 오느르 좀 비곤하내 일찍 가야겟다"
@@ -539,6 +540,8 @@ class Coach(private val context: Context, private val settings: Settings) {
             Input: "어 가나 다 마 뭐시깽이"
             Output: {"ok":false}
             Input: "그거 어제 그 아니 뭐였지"
+            Output: {"ok":false}
+            Input: "구독 좋아요 알림 설정까지 부탁드립니다"
             Output: {"ok":false}
 
             Output raw JSON only: {"ok":true,"fixed_ko":"..."} or {"ok":false}
