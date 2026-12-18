@@ -188,7 +188,7 @@ def generate_patch(old_path: Path, new_path: Path, out_path: Path) -> None:
     print(f"Patch created: {out_path} ({patch_size / (1024*1024):.2f} MB vs full {new_len / (1024*1024):.2f} MB, {ratio:.1f}%)")
 
 
-def verify_patch(old_path: Path, patch_path: Path, expected_new_path: Path) -> None:
+def apply_patch(old_path: Path, patch_path: Path, out_path: Path) -> None:
     old_data = old_path.read_bytes()
     out = bytearray()
     with gzip.open(patch_path, "rb") as gz:
@@ -197,7 +197,7 @@ def verify_patch(old_path: Path, patch_path: Path, expected_new_path: Path) -> N
         old_size, new_size = struct.unpack(">QQ", gz.read(16))
         old_sha = gz.read(32)
         new_sha = gz.read(32)
-        assert old_size == len(old_data), "old_size mismatch"
+        assert old_size == len(old_data), f"old_size mismatch: {len(old_data)} != {old_size}"
         assert old_sha == sha256_bytes(old_data), "old_sha256 mismatch"
         while True:
             b = gz.read(1)
@@ -212,15 +212,29 @@ def verify_patch(old_path: Path, patch_path: Path, expected_new_path: Path) -> N
                 out.extend(gz.read(length))
             else:
                 raise ValueError(f"Unknown op {op}")
-    assert len(out) == new_size, f"Size mismatch: {len(out)} != {new_size}"
-    assert sha256_bytes(bytes(out)) == new_sha, "Reconstructed SHA-256 mismatch!"
-    assert bytes(out) == expected_new_path.read_bytes(), "Byte-for-byte comparison failed!"
+    result = bytes(out)
+    assert len(result) == new_size, f"Size mismatch: {len(result)} != {new_size}"
+    assert sha256_bytes(result) == new_sha, "Reconstructed SHA-256 mismatch!"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(result)
+    print(f"Applied patch -> {out_path} ({len(result)} bytes, SHA-256 verified!)")
+
+
+def verify_patch(old_path: Path, patch_path: Path, expected_new_path: Path) -> None:
+    import tempfile
+    with tempfile.NamedTemporaryFile(delete=True) as tmp:
+        out_p = Path(tmp.name)
+        apply_patch(old_path, patch_path, out_p)
+        assert out_p.read_bytes() == expected_new_path.read_bytes(), "Byte-for-byte comparison failed!"
     print("Verified: reconstructed APK matches new APK 100% byte-for-byte!")
 
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 5 and sys.argv[1] == "--apply":
+        apply_patch(Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]))
+        sys.exit(0)
     if len(sys.argv) < 4:
-        print("Usage: make_patch.py <old.apk> <new.apk> <out.elpatch> [--verify]", file=sys.stderr)
+        print("Usage: make_patch.py <old.apk> <new.apk> <out.elpatch> [--verify] | make_patch.py --apply <old.apk> <patch.elpatch> <out.apk>", file=sys.stderr)
         sys.exit(1)
     old_p, new_p, out_p = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
     generate_patch(old_p, new_p, out_p)
