@@ -3,6 +3,8 @@ package com.jacob.echolingo.ui
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -12,11 +14,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -32,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.jacob.echolingo.data.AppDatabase
+import com.jacob.echolingo.data.CuratedLecturePack
 import com.jacob.echolingo.data.Pattern
 import com.jacob.echolingo.data.examples
 import com.jacob.echolingo.data.toJson
@@ -40,6 +47,7 @@ import com.jacob.echolingo.llm.LocalLlmEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PatternsScreen(db: AppDatabase, coach: Coach, speak: (String) -> Unit) {
     val scope = rememberCoroutineScope()
@@ -61,7 +69,10 @@ fun PatternsScreen(db: AppDatabase, coach: Coach, speak: (String) -> Unit) {
                 p.template.lowercase().contains(q) ||
                     p.meaningKo.lowercase().contains(q) ||
                     p.originKo.lowercase().contains(q) ||
-                    p.originEn.lowercase().contains(q)
+                    p.originEn.lowercase().contains(q) ||
+                    p.trapCategory.lowercase().contains(q) ||
+                    p.lectureNoteKo.lowercase().contains(q) ||
+                    p.commonMistakeEn.lowercase().contains(q)
             }
         }
     }
@@ -100,17 +111,44 @@ fun PatternsScreen(db: AppDatabase, coach: Coach, speak: (String) -> Unit) {
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         item {
-            Row(
-                Modifier.fillMaxWidth().padding(top = 16.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "내 패턴 ${patterns.size}개",
-                    style = MaterialTheme.typography.titleLarge,
-                )
-                if (patterns.isNotEmpty()) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.fillMaxWidth().padding(top = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "내 강의 패턴 ${patterns.size}개",
+                        style = MaterialTheme.typography.titleLarge,
+                    )
+                    if (patterns.isNotEmpty()) {
+                        TextButton(
+                            enabled = !batchPolishing,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                            onClick = { showClearAllDialog = true },
+                        ) { Text("🗑️ 전체 삭제") }
+                    }
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    OutlinedButton(
+                        enabled = !batchPolishing,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        onClick = {
+                            scope.launch {
+                                val added = CuratedLecturePack.installIntoDb(db)
+                                batchMsg = if (added > 0) {
+                                    "🎓 한국인 헷갈림 필수 강의 팩 ${added}개를 추가했어요! 복습 탭에서 바로 연습해 보세요."
+                                } else {
+                                    "🎓 필수 강의 팩 16개가 이미 모두 들어 있어요."
+                                }
+                            }
+                        },
+                    ) { Text("🎓 필수 강의 팩 (${CuratedLecturePack.CARDS.size}개)") }
+
+                    if (patterns.isNotEmpty()) {
                         OutlinedButton(
                             enabled = !batchPolishing,
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
@@ -118,7 +156,7 @@ fun PatternsScreen(db: AppDatabase, coach: Coach, speak: (String) -> Unit) {
                                 scope.launch {
                                     batchPolishing = true
                                     batchMsg = null
-                                    val snapshot = patterns.take(20)
+                                    val snapshot = patterns.take(15)
                                     batchTotal = snapshot.size
                                     batchDone = 0
                                     var updated = 0
@@ -135,7 +173,7 @@ fun PatternsScreen(db: AppDatabase, coach: Coach, speak: (String) -> Unit) {
                                             }
                                             batchDone++
                                         }
-                                        batchMsg = "미국식 영어 교정 완료: ${updated}개 다듬음 · ${removed}개 비문 정리"
+                                        batchMsg = "긴 문장 강의식 업그레이드 완료: ${updated}개 다듬음 · ${removed}개 비문 정리"
                                     } catch (e: CancellationException) {
                                         throw e
                                     } catch (e: Exception) {
@@ -146,40 +184,49 @@ fun PatternsScreen(db: AppDatabase, coach: Coach, speak: (String) -> Unit) {
                                 }
                             },
                         ) {
-                            Text(if (batchPolishing) "교정 중 ($batchDone/$batchTotal)…" else "✨ 일괄 교정")
+                            Text(if (batchPolishing) "업그레이드 중 ($batchDone/$batchTotal)…" else "✨ 긴 문장 일괄 교정")
                         }
-                        TextButton(
-                            enabled = !batchPolishing,
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
-                            onClick = { showClearAllDialog = true },
-                        ) { Text("🗑️") }
                     }
                 }
-            }
-            if (patterns.isNotEmpty()) {
-                Spacer(Modifier.size(8.dp))
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    placeholder = { Text("영어 패턴 · 한국어 뜻 검색…") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            if (batchPolishing && batchTotal > 0) {
-                Spacer(Modifier.size(6.dp))
-                LinearProgressIndicator(
-                    progress = { batchDone.toFloat() / batchTotal },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            batchMsg?.let {
-                Spacer(Modifier.size(6.dp))
-                InfoCard(it)
+
+                if (patterns.isNotEmpty()) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("영어 패턴 · 한국어 뜻 · 함정 유형 검색…") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (batchPolishing && batchTotal > 0) {
+                    LinearProgressIndicator(
+                        progress = { batchDone.toFloat() / batchTotal },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                batchMsg?.let { InfoCard(it) }
             }
         }
         if (patterns.isEmpty()) {
-            item { InfoCard("아직 패턴이 없어요. 수집 탭에서 말소리를 모은 뒤 '지금 패턴 만들기'를 눌러 보세요.") }
+            item {
+                OutlinedCard(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("아직 패턴이 없어요", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "수집 탭에서 말소리·유튜브 강의·강의 노트를 추가하거나, 아래 버튼으로 한국인이 가장 많이 헷갈리는 2문장 스토리텔링 필수 강의 16개를 바로 불러와 연습해 보세요.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Button(onClick = {
+                            scope.launch {
+                                val added = CuratedLecturePack.installIntoDb(db)
+                                batchMsg = "🎓 한국인 헷갈림 필수 강의 팩 ${added}개를 불러왔어요!"
+                            }
+                        }) {
+                            Text("🎓 한국인 헷갈림 필수 강의 팩 바로 불러오기 (${CuratedLecturePack.CARDS.size}개)")
+                        }
+                    }
+                }
+            }
         } else if (filteredPatterns.isEmpty()) {
             item { InfoCard("'${searchQuery.trim()}'에 맞는 패턴이 없어요.") }
         }
@@ -211,7 +258,16 @@ private fun PatternCard(
     Card(Modifier.fillMaxWidth().clickable(onClick = onToggle)) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text(pattern.template, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    if (pattern.trapCategory.isNotBlank()) {
+                        Text(
+                            "🎯 ${pattern.trapCategory}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    Text(pattern.template, style = MaterialTheme.typography.titleMedium)
+                }
                 if (pattern.frequency >= 2) {
                     Text(
                         "🔥 ×${pattern.frequency}",
@@ -222,16 +278,58 @@ private fun PatternCard(
             }
             Text(pattern.meaningKo, style = MaterialTheme.typography.bodySmall)
             if (open) {
+                HorizontalDivider()
                 if (pattern.originKo.isNotBlank()) {
-                    Text("내가 했던 말: ${pattern.originKo}", style = MaterialTheme.typography.bodySmall)
-                    Text("→ ${pattern.originEn}", style = MaterialTheme.typography.bodyMedium)
-                }
-                examples.forEach { ex ->
+                    Text("💬 상황 맥락", style = MaterialTheme.typography.labelMedium)
+                    Text(pattern.originKo, style = MaterialTheme.typography.bodySmall)
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = { speak(ex.en) }) { Text("▶") }
-                        Column {
-                            Text(ex.en, style = MaterialTheme.typography.bodyMedium)
-                            Text(ex.ko, style = MaterialTheme.typography.bodySmall)
+                        TextButton(
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                            onClick = { speak(pattern.originEn) },
+                        ) { Text("▶") }
+                        Text(
+                            "✅ ${pattern.originEn}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                if (pattern.commonMistakeEn.isNotBlank()) {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                "❌ 한국인이 흔히 하는 직역/실수",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                            Text(pattern.commonMistakeEn, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+                if (pattern.lectureNoteKo.isNotBlank()) {
+                    InfoCard("🎓 1분 핵심 강의\n${pattern.lectureNoteKo}")
+                }
+                if (examples.isNotEmpty()) {
+                    Text("📖 긴 문장 실전 예문", style = MaterialTheme.typography.labelMedium)
+                    examples.forEach { ex ->
+                        Row(verticalAlignment = Alignment.Top) {
+                            TextButton(
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                onClick = { speak(ex.en) },
+                            ) { Text("▶") }
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(ex.en, style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    ex.ko,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
                 }
@@ -261,7 +359,7 @@ private fun PatternCard(
                             Spacer(Modifier.size(6.dp))
                             Text(busyStatus ?: "교정 중…")
                         } else {
-                            Text("✨ 미국식 교정")
+                            Text("✨ 강의식 교정")
                         }
                     }
                     OutlinedButton(enabled = !loading && !disabled, onClick = {
@@ -279,7 +377,7 @@ private fun PatternCard(
                             }
                             loading = false
                         }
-                    }) { Text("예문 더") }
+                    }) { Text("긴 예문 더") }
                     TextButton(enabled = !loading && !disabled, onClick = { scope.launch { db.patterns().delete(pattern) } }) { Text("삭제") }
                 }
             }

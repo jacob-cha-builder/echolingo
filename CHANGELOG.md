@@ -4,6 +4,21 @@ EchoLingo의 모든 주요 변경 이력입니다. (앱 내 패치노트 [`Patch
 
 ---
 
+## [v0.8.0] — 2026-12-21
+**긴 문장(20~35단어) 2문장 스토리텔링 · 한국인 헷갈림 1분 강의 · 강의 노트·필수 팩 16개**
+- 📏 **긴 문맥 수집·정제 파이프라인 전환**:
+  - VAD `minSilenceDuration` `0.60s → 0.95s`(마이크) / `0.65s → 1.05s`(미디어), `maxSpeechDuration` `12s → 22~24s`, 폰 기본 STT 침묵 대기 `2.6s` 확대
+  - `CaptureService` 10초·220자 문맥 덩어리 병합 + `UtteranceFilter.groupIntoContextClusters` 인접 발화 문맥 묶기 + `Coach.kt` 75자 강제 절단 제거 (최대 260자 보존)
+- 🎓 **한국인 헷갈림 강의형 AI 엔진 (`Coach.kt`, `LocalLlm.kt`, Room DB v4)**:
+  - 5대 한국인 함정 분류(`직역 함정`, `어순 전환`, `시제·조동사`, `전치사·동사`, `긴 문장 연결`) + `20~35단어 2문장 스토리텔링` 생성 및 원어민 검수 (`words 6..48`, KV 캐시 `1536 → 2048`)
+  - Room DB `v4` 마이그레이션(`MIGRATION_3_4`): `commonMistakeEn`(❌ 흔한 직역/오답), `lectureNoteKo`(🎓 1분 핵심 강의), `trapCategory` 컬럼 추가 + `Source.LECTURE` 지원
+- 📚 **한국인 헷갈림 필수 강의 팩 16개 내장 (`CuratedLecturePack.kt`)**: 원탭으로 검증된 16개 스토리텔링 미니 강의 카드 즉시 추가 (복습/패턴/수집 탭 모두 지원)
+- 📝 **강의 노트·대본 붙여넣기 (`CollectScreen.kt`)**: 멀티라인 유튜브 강의 대본/정리 노트를 붙여넣어 즉시 미니 강의 카드 생성 또는 `🎓` 대기열 적재
+- 🧩 **긴 문장 전용 연습 UX (`ReviewScreen.kt`, `PatternsScreen.kt`)**:
+  - `BlockBuilderMode`: 단어 1개씩 대신 자연스러운 영어 의미 덩어리(청크) 조립(`chunkIntoMeaningBlocks`)
+  - `ReviewCard`: `❌ 흔한 직역/오답` + `🎓 1분 핵심 강의` 표시, 멀티라인 입력, Gemma 4 발음 녹음 12초 확대
+  - `AutoShadowingMode`: 단어 수에 비례한 자동 재생·생각 대기 시간 조절
+
 ## [v0.7.2] — 2026-12-14
 **한국어 클리닝·일괄 삭제 · 인앱 말하기 인식 · 패턴 검색 · UI 전면 정리**
 - 🗑️ **수집 문장 일괄 삭제 · 직접 추가 · 인라인 수정**: `전체 싹 비우기` / `대기 문장만 비우기` 확인 다이얼로그, 한국어 1문장 빠른 직접 입력, 수집 문장 탭 수정(+ 재패턴화 대기)

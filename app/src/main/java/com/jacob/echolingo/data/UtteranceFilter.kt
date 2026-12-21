@@ -282,14 +282,15 @@ object UtteranceFilter {
             }
 
             // 2. Punctuation-free Korean sentence-final ending followed by a new clause.
-            if (nextWord != null && currentCompactLen() >= 5) {
+            // Require >= 14 compact chars before splitting so short remarks stay attached to full context.
+            if (nextWord != null && currentCompactLen() >= 14) {
                 val cleanWord = word.trimEnd(',', ';', ':')
                 val cleanNext = nextWord.trimStart('"', '\'', '(')
                 val nextIsAuxiliary = KO_AUXILIARY_PREFIXES.any { cleanNext.startsWith(it) }
                 if (!nextIsAuxiliary && endsWithKoreanSentenceEnding(cleanWord)) {
                     val remainingCompactLen = words.subList(i + 1, words.size)
                         .sumOf { w -> w.count { it in '가'..'힣' || it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' } }
-                    if (remainingCompactLen >= 3) {
+                    if (remainingCompactLen >= 5) {
                         val sentence = buf.joinToString(" ").trim()
                         if (sentence.isNotEmpty()) completed.add(sentence)
                         buf.clear()
@@ -496,42 +497,149 @@ object UtteranceFilter {
     data class UtteranceCluster(
         val representative: Utterance,
         val members: List<Utterance>,
+        val mergedContext: String = representative.text,
     ) {
         val repeatCount: Int get() = members.size
         val hasMe: Boolean get() = members.any { it.source == Source.ME }
+        val isLecture: Boolean get() = members.any { it.source == Source.LECTURE }
+    }
+
+    /**
+     * Stitches adjacent short utterances spoken within [maxWindowMs] from the same source into rich
+     * 1-3 sentence context blocks (up to [maxChars]), then clusters near-duplicate blocks so repeated
+     * ideas are prioritized while preserving full conversational/lecture flow.
+     */
+    fun groupIntoContextClusters(
+        utterances: List<Utterance>,
+        maxWindowMs: Long = 25_000L,
+        maxChars: Int = 240,
+    ): List<UtteranceCluster> {
+        if (utterances.isEmpty()) return emptyList()
+        val chrono = utterances.sortedBy { it.createdAt }
+        val contextBlocks = ArrayList<MutableList<Utterance>>()
+
+        for (u in chrono) {
+            val prevBlock = contextBlocks.lastOrNull()
+            val prevLast = prevBlock?.lastOrNull()
+            val canStitch = prevBlock != null &&
+                prevLast != null &&
+                prevLast.source == u.source &&
+                u.source != Source.LECTURE &&
+                (u.createdAt - prevLast.createdAt) in 0L..maxWindowMs &&
+                prevBlock.size < 4 &&
+                (prevBlock.sumOf { it.text.length + 1 } + u.text.length) <= maxChars &&
+                koreanSimilarity(prevLast.text, u.text) < 0.55f
+
+            if (canStitch) {
+                prevBlock.add(u)
+            } else {
+                contextBlocks.add(mutableListOf(u))
+            }
+        }
+
+        // Convert each stitched block into a single merged text + all underlying member rows.
+        data class StitchedBlock(val text: String, val members: MutableList<Utterance>, var repeats: Int = 1)
+        val mergedGroups = ArrayList<StitchedBlock>()
+        for (block in contextBlocks) {
+            val combinedText = block.joinToString(" ") { it.text.trim() }.replace(MULTI_SPACE, " ").trim()
+            val existing = mergedGroups.firstOrNull { g ->
+                koreanSimilarity(g.text, combinedText) >= 0.55f
+            }
+            if (existing != null) {
+                existing.members.addAll(block)
+                existing.repeats++
+            } else {
+                mergedGroups.add(StitchedBlock(combinedText, block.toMutableList(), repeats = 1))
+            }
+        }
+
+        return mergedGroups.map { g ->
+            val rep = g.members
+                .sortedWith(
+                    compareBy<Utterance> {
+                        when (it.source) {
+                            Source.LECTURE -> 0
+                            Source.ME -> 1
+                            else -> 2
+                        }
+                    }.thenByDescending { it.text.length },
+                )
+                .first()
+            UtteranceCluster(
+                representative = rep,
+                members = g.members,
+                mergedContext = g.text,
+            )
+        }.sortedWith(
+            // Prioritize lecture notes, repeated ideas, user's own speech, and richer/longer context.
+            compareBy<UtteranceCluster> { if (it.isLecture) 0 else 1 }
+                .thenByDescending { it.repeatCount }
+                .thenBy { if (it.hasMe) 0 else 1 }
+                .thenByDescending { it.mergedContext.length }
+                .thenBy { it.representative.createdAt },
+        )
+    }
+
+    /**
+     * Splits a pasted multi-paragraph lecture note or YouTube script into clean 120..420 char blocks
+     * preserving full multi-sentence explanations for direct mini-lecture card extraction.
+     */
+    fun splitLectureScript(rawScript: String, maxBlockChars: Int = 420, maxBlocks: Int = 6): List<String> {
+        val normalized = rawScript
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+            .trim()
+        if (normalized.isBlank()) return emptyList()
+
+        val paragraphs = normalized
+            .split(Regex("""\n{2,}"""))
+            .map { it.replace(Regex("""\s+"""), " ").trim() }
+            .filter { it.length >= 12 }
+
+        val blocks = ArrayList<String>()
+        val buf = StringBuilder()
+
+        fun flushBuf() {
+            val text = buf.toString().trim()
+            if (text.length >= 12) blocks.add(text)
+            buf.clear()
+        }
+
+        for (para in paragraphs) {
+            if (para.length <= maxBlockChars) {
+                if (buf.isNotEmpty() && buf.length + 1 + para.length > maxBlockChars) {
+                    flushBuf()
+                }
+                if (buf.isNotEmpty()) buf.append(' ')
+                buf.append(para)
+                if (buf.length >= 160) flushBuf()
+            } else {
+                flushBuf()
+                val sentences = para.split(Regex("""(?<=[.!?。])\s+""")).filter { it.isNotBlank() }
+                for (s in sentences) {
+                    if (buf.isNotEmpty() && buf.length + 1 + s.length > maxBlockChars) {
+                        flushBuf()
+                    }
+                    if (s.length > maxBlockChars) {
+                        blocks.add(s.take(maxBlockChars).trim())
+                    } else {
+                        if (buf.isNotEmpty()) buf.append(' ')
+                        buf.append(s)
+                    }
+                }
+                flushBuf()
+            }
+        }
+        flushBuf()
+        return blocks.take(maxBlocks)
     }
 
     /**
      * Groups near-duplicate utterances together so repeated expressions are prioritized first
      * and processed once with boosted frequency instead of wasting LLM calls.
      */
-    fun clusterByRepetition(utterances: List<Utterance>): List<UtteranceCluster> {
-        val groups = ArrayList<MutableList<Utterance>>()
-        for (u in utterances) {
-            val match = groups.firstOrNull { g ->
-                koreanSimilarity(g.first().text, u.text) >= 0.55f
-            }
-            if (match != null) {
-                match.add(u)
-            } else {
-                groups.add(mutableListOf(u))
-            }
-        }
-        return groups.map { members ->
-            val rep = members
-                .sortedWith(
-                    compareBy<Utterance> { if (it.source == Source.ME) 0 else 1 }
-                        .thenByDescending { it.text.length },
-                )
-                .first()
-            UtteranceCluster(rep, members)
-        }.sortedWith(
-            // Prioritize repeated speech first, then user's own speech ([me]), then oldest.
-            compareByDescending<UtteranceCluster> { it.repeatCount }
-                .thenBy { if (it.hasMe) 0 else 1 }
-                .thenBy { it.representative.createdAt },
-        )
-    }
+    fun clusterByRepetition(utterances: List<Utterance>): List<UtteranceCluster> =
+        groupIntoContextClusters(utterances)
 
     /** Instant (<1ms) client-side speaking accuracy check against a target pattern & reference sentence. */
     data class QuickCheckResult(

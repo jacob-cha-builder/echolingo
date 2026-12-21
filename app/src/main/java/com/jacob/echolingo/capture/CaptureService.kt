@@ -378,7 +378,8 @@ class CaptureService : LifecycleService() {
                     openRecord = { micRecord(route.preferredInput, sourcePreset.androidSource) },
                     engine = engine,
                     vadThreshold = 0.38f,
-                    minSilenceDuration = 0.60f,
+                    minSilenceDuration = 0.95f,
+                    maxSpeechDuration = 22f,
                     useNoiseSuppressor = false,
                     isPaused = { isMicPaused() },
                     onHardwareHeld = { _micHardwareHeld.value = it },
@@ -427,8 +428,8 @@ class CaptureService : LifecycleService() {
         putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, true)
         putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
-        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
+        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2600L)
+        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
         putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
     }
 
@@ -688,7 +689,8 @@ class CaptureService : LifecycleService() {
                     openRecord = { playbackRecord(mp) },
                     engine = engine,
                     vadThreshold = 0.40f,
-                    minSilenceDuration = 0.65f,
+                    minSilenceDuration = 1.05f,
+                    maxSpeechDuration = 24f,
                     onLevel = { _mediaLevel.value = it },
                 ) { handleSegment(engine, it, fromMedia = true) }
             } catch (e: CancellationException) {
@@ -864,8 +866,9 @@ class CaptureService : LifecycleService() {
     }
 
     /**
-     * Stitches brief mid-sentence pauses and splits immediately whenever a sentence completes,
-     * saving each complete sentence as its own clean Utterance row.
+     * Stitches consecutive speech into rich 1-3 sentence context blocks (target 55..220 compact chars)
+     * so connected Korean thoughts & YouTube lecture explanations stay intact instead of getting
+     * chopped into tiny fragments. Still flushes cleanly after [SENTENCE_FLUSH_DELAY_MS] of silence.
      */
     private suspend fun ingestWithSentenceSplit(
         newText: String,
@@ -877,42 +880,68 @@ class CaptureService : LifecycleService() {
         val toInsert = ArrayList<Utterance>()
         var trailingToSchedule: PendingFragment? = null
 
+        fun compactLen(s: String): Int =
+            s.count { it in '가'..'힣' || it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' }
+
         bufferLock.withLock {
             val prev = if (fromMedia) pendingMedia else pendingMic
             val canMerge = prev != null &&
                 prev.source == source &&
                 (now - prev.updatedAt) <= SENTENCE_MERGE_WINDOW_MS &&
-                (prev.text.length + newText.length) <= 150
+                (prev.text.length + newText.length) <= MAX_CONTEXT_MERGE_CHARS
 
             if (prev != null && !canMerge) {
-                if (UtteranceFilter.isMeaningful(prev.text)) {
-                    toInsert.add(Utterance(text = prev.text, source = prev.source, lang = prev.lang, createdAt = prev.updatedAt))
+                val cleanPrev = UtteranceFilter.cleanKoreanSurface(prev.text)
+                if (UtteranceFilter.isMeaningful(cleanPrev)) {
+                    toInsert.add(Utterance(text = cleanPrev, source = prev.source, lang = prev.lang, createdAt = prev.updatedAt))
                 }
             }
 
             val combined = if (canMerge) "${prev.text} $newText" else newText
             val split = UtteranceFilter.splitCompletedSentences(combined)
 
+            // Accumulate completed sentences into rich multi-clause / 2-sentence context blocks.
+            val blockBuf = StringBuilder()
             for (sentence in split.completed) {
                 val clean = UtteranceFilter.cleanKoreanSurface(sentence)
-                if (UtteranceFilter.isMeaningful(clean)) {
-                    toInsert.add(Utterance(text = clean, source = source, lang = lang, createdAt = now))
+                if (clean.isBlank()) continue
+                if (blockBuf.isNotEmpty() && blockBuf.length + 1 + clean.length > MAX_CONTEXT_BLOCK_CHARS) {
+                    val readyBlock = blockBuf.toString().trim()
+                    if (UtteranceFilter.isMeaningful(readyBlock)) {
+                        toInsert.add(Utterance(text = readyBlock, source = source, lang = lang, createdAt = now))
+                    }
+                    blockBuf.clear()
+                }
+                if (blockBuf.isNotEmpty()) blockBuf.append(' ')
+                blockBuf.append(clean)
+                if (compactLen(blockBuf.toString()) >= TARGET_CONTEXT_MIN_CHARS) {
+                    val readyBlock = blockBuf.toString().trim()
+                    if (UtteranceFilter.isMeaningful(readyBlock)) {
+                        toInsert.add(Utterance(text = readyBlock, source = source, lang = lang, createdAt = now))
+                    }
+                    blockBuf.clear()
                 }
             }
 
             val tail = split.trailingIncomplete?.trim().orEmpty()
-            val tailCompactLen = tail.count { it in '가'..'힣' || it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' }
+            val carried = buildString {
+                if (blockBuf.isNotEmpty()) append(blockBuf.toString().trim())
+                if (tail.isNotEmpty()) {
+                    if (isNotEmpty()) append(' ')
+                    append(tail)
+                }
+            }.trim()
+
             val nextPending = when {
-                tail.isEmpty() -> null
-                tailCompactLen >= 38 -> {
-                    // Long enough clause without terminal ending: save immediately so nothing lags.
-                    val cleanTail = UtteranceFilter.cleanKoreanSurface(tail)
-                    if (UtteranceFilter.isMeaningful(cleanTail)) {
-                        toInsert.add(Utterance(text = cleanTail, source = source, lang = lang, createdAt = now))
+                carried.isEmpty() -> null
+                compactLen(carried) >= MAX_INCOMPLETE_COMPACT_CHARS -> {
+                    val cleanCarried = UtteranceFilter.cleanKoreanSurface(carried)
+                    if (UtteranceFilter.isMeaningful(cleanCarried)) {
+                        toInsert.add(Utterance(text = cleanCarried, source = source, lang = lang, createdAt = now))
                     }
                     null
                 }
-                else -> PendingFragment(tail, source, lang, fromMedia, now)
+                else -> PendingFragment(carried, source, lang, fromMedia, now)
             }
 
             if (fromMedia) {
@@ -934,13 +963,15 @@ class CaptureService : LifecycleService() {
             }
             val last = toInsert.last()
             val prefix = if (fromMedia) "📺" else if (last.source == Source.ME) "🙋" else "👥"
-            val suffix = if (toInsert.size > 1) " (+${toInsert.size - 1}문장 분리)" else ""
-            val line = "$prefix ${last.text.take(36)}$suffix"
+            val suffix = if (toInsert.size > 1) " (+${toInsert.size - 1}문맥 저장)" else ""
+            val line = "$prefix ${last.text.take(40)}$suffix"
             _status.value = "최근 수집: $line"
             lastCapturedLine = line
             refreshNotificationSilently()
         } else if (trailingToSchedule == null) {
             _debugInfo.value = "짧은 말/추임새 제외: ${newText.take(16)}"
+        } else {
+            _debugInfo.value = "문맥 이어듣는 중 (${trailingToSchedule.text.length}자): ${trailingToSchedule.text.take(28)}…"
         }
 
         trailingToSchedule?.let { frag ->
@@ -1115,8 +1146,12 @@ class CaptureService : LifecycleService() {
     companion object {
         private const val CHANNEL_ID = "capture"
         private const val NOTIFICATION_ID = 1
-        private const val SENTENCE_MERGE_WINDOW_MS = 5_500L
-        private const val SENTENCE_FLUSH_DELAY_MS = 4_500L
+        private const val SENTENCE_MERGE_WINDOW_MS = 10_000L
+        private const val SENTENCE_FLUSH_DELAY_MS = 7_000L
+        private const val TARGET_CONTEXT_MIN_CHARS = 55
+        private const val MAX_CONTEXT_BLOCK_CHARS = 220
+        private const val MAX_CONTEXT_MERGE_CHARS = 260
+        private const val MAX_INCOMPLETE_COMPACT_CHARS = 110
         private const val EXTRA_CODE = "projection_code"
         private const val EXTRA_DATA = "projection_data"
         private const val ACTION_START_MIC = "com.jacob.echolingo.START_MIC"

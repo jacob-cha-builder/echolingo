@@ -107,7 +107,7 @@ private fun EchoLingoApp(
                 0 -> ReviewScreen(db, settings, coach, speak)
                 1 -> TalkScreen(db, coach, speak, talkState)
                 2 -> PatternsScreen(db, coach, speak)
-                else -> CollectScreen(db, settings)
+                else -> CollectScreen(db, settings, coach)
             }
         }
     }

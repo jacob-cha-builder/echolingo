@@ -17,6 +17,7 @@ import com.jacob.echolingo.data.AppDatabase
 import com.jacob.echolingo.data.DailyDeckManager
 import com.jacob.echolingo.data.DailyTopic
 import com.jacob.echolingo.data.Settings
+import com.jacob.echolingo.data.Source
 import com.jacob.echolingo.data.UtteranceFilter
 import com.jacob.echolingo.data.toIdJson
 import com.jacob.echolingo.data.todayKey
@@ -102,15 +103,20 @@ class PatternWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 val clusters = UtteranceFilter.clusterByRepetition(pending).take(MAX_CLUSTERS_PER_RUN)
                 val coach = Coach(applicationContext, settings)
 
-                // Phase 1: Clean ALL Korean sentences first, update DB with clean Korean, and drop garbage!
+                // Phase 1: Clean ALL Korean context blocks first (preserving full 1-3 sentence flow!),
+                // update DB with clean Korean, and drop unsalvageable garbage!
                 val cleanedTargets = ArrayList<CleanedCluster>(clusters.size)
                 var cleanDone = 0
                 for (cluster in clusters) {
                     if (System.currentTimeMillis() >= deadline) break
-                    val repeatTag = if (cluster.repeatCount > 1) " (반복 ×${cluster.repeatCount})" else ""
+                    val repeatTag = if (cluster.repeatCount > 1) " (문맥 묶음 ×${cluster.repeatCount})" else ""
                     _progress.value = PatternProgress(
                         running = true,
-                        stage = "1단계 · 한국어 문장 다듬기 (${cleanDone + 1}/${clusters.size})$repeatTag",
+                        stage = if (cluster.isLecture) {
+                            "1단계 · 강의 노트 준비 (${cleanDone + 1}/${clusters.size})"
+                        } else {
+                            "1단계 · 긴 한국어 문맥 다듬기 (${cleanDone + 1}/${clusters.size})$repeatTag"
+                        },
                         done = cleanDone,
                         total = clusters.size * 2,
                         added = added,
@@ -120,17 +126,23 @@ class PatternWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                     )
                     val memberIds = cluster.members.map { it.id }
                     try {
-                        val cleanKo = coach.cleanKoreanSentence(cluster.representative.text)
-                        if (cleanKo == null) {
-                            // Unsalvageable garbled Korean -> delete from DB so it never pollutes English extraction!
-                            db.utterances().deleteByIds(memberIds)
-                            cleanedNoise += memberIds.size
-                        } else {
-                            if (cleanKo != cluster.representative.text) {
-                                db.utterances().updateText(cluster.representative.id, cleanKo)
-                            }
+                        if (cluster.isLecture) {
+                            // User-pasted lecture notes may intentionally mix English & Korean; keep intact.
                             cleanedKo++
-                            cleanedTargets.add(CleanedCluster(cluster, cleanKo))
+                            cleanedTargets.add(CleanedCluster(cluster, cluster.mergedContext))
+                        } else {
+                            val cleanKo = coach.cleanKoreanSentence(cluster.mergedContext)
+                            if (cleanKo == null) {
+                                // Unsalvageable garbled Korean -> delete from DB so it never pollutes English extraction!
+                                db.utterances().deleteByIds(memberIds)
+                                cleanedNoise += memberIds.size
+                            } else {
+                                if (cleanKo != cluster.representative.text) {
+                                    db.utterances().updateText(cluster.representative.id, cleanKo)
+                                }
+                                cleanedKo++
+                                cleanedTargets.add(CleanedCluster(cluster, cleanKo))
+                            }
                         }
                     } catch (e: CancellationException) {
                         throw e
@@ -142,16 +154,16 @@ class PatternWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                     cleanDone++
                 }
 
-                // Phase 2: Extract natural everyday US English patterns ONLY from verified clean Korean!
+                // Phase 2: Build 20-35 word 2-sentence American storytelling mini-lecture cards!
                 val totalSteps = cleanDone + cleanedTargets.size
                 var extractDone = 0
                 for (target in cleanedTargets) {
                     if (System.currentTimeMillis() >= deadline) break
                     val cluster = target.cluster
-                    val repeatTag = if (cluster.repeatCount > 1) " (반복 ×${cluster.repeatCount})" else ""
+                    val repeatTag = if (cluster.repeatCount > 1) " (×${cluster.repeatCount})" else ""
                     _progress.value = PatternProgress(
                         running = true,
-                        stage = "2단계 · 미국식 영어 패턴 만들기 (${extractDone + 1}/${cleanedTargets.size})$repeatTag",
+                        stage = "2단계 · 긴 문장 강의 카드 만들기 (${extractDone + 1}/${cleanedTargets.size})$repeatTag",
                         done = cleanDone + extractDone,
                         total = totalSteps,
                         added = added,
@@ -162,11 +174,19 @@ class PatternWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                     val existingPatterns = db.patterns().allOnce()
                     val memberIds = cluster.members.map { it.id }
                     try {
-                        val outcome = coach.extractPatternsFromCleanKorean(
-                            cleanKo = target.cleanKo,
-                            existingPatterns = existingPatterns,
-                            repeatCount = cluster.repeatCount,
-                        )
+                        val outcome = if (cluster.isLecture) {
+                            coach.extractPatternFromLectureBlock(
+                                lectureBlock = target.cleanKo,
+                                existingPatterns = existingPatterns,
+                                repeatCount = cluster.repeatCount.coerceAtLeast(2),
+                            )
+                        } else {
+                            coach.extractPatternsFromCleanKorean(
+                                cleanKo = target.cleanKo,
+                                existingPatterns = existingPatterns,
+                                repeatCount = cluster.repeatCount,
+                            )
+                        }
                         val now = System.currentTimeMillis()
                         db.withTransaction {
                             if (outcome.newPatterns.isNotEmpty()) {
@@ -286,7 +306,9 @@ class PatternWorker(context: Context, params: WorkerParameters) : CoroutineWorke
 
         private suspend fun purgeNoiseLocked(db: AppDatabase): Int {
             val all = db.utterances().allUnprocessed()
-            val noiseIds = all.filterNot { UtteranceFilter.isMeaningful(it.text) }.map { it.id }
+            val noiseIds = all
+                .filter { it.source != Source.LECTURE && !UtteranceFilter.isMeaningful(it.text) }
+                .map { it.id }
             if (noiseIds.isNotEmpty()) {
                 db.utterances().deleteByIds(noiseIds)
             }

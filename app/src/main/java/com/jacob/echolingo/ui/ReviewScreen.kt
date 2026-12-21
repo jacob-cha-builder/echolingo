@@ -20,6 +20,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -48,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.jacob.echolingo.data.AppDatabase
+import com.jacob.echolingo.data.CuratedLecturePack
 import com.jacob.echolingo.data.DailyDeckManager
 import com.jacob.echolingo.data.Example
 import com.jacob.echolingo.data.Pattern
@@ -176,8 +179,14 @@ fun ReviewScreen(db: AppDatabase, settings: Settings, coach: Coach, speak: (Stri
             }
             cards.isEmpty() -> {
                 InfoCard(
-                    "아직 오늘의 패턴이 없어요.\n수집 탭에서 말소리를 모으고 '지금 패턴 만들기'를 누르면 매일 10패턴이 준비되어 4가지 모드로 바로 연습할 수 있습니다.",
+                    "아직 오늘의 강의 패턴이 없어요.\n수집 탭에서 말소리·유튜브 강의·강의 노트를 추가하거나, 아래 버튼으로 한국인이 가장 많이 헷갈리는 2문장 스토리텔링 필수 강의 16개를 바로 불러와 연습해 보세요.",
                 )
+                Button(onClick = {
+                    scope.launch {
+                        CuratedLecturePack.installIntoDb(db)
+                        loadToday(forceNewDeck = true)
+                    }
+                }) { Text("🎓 한국인 헷갈림 필수 강의 팩으로 바로 시작 (${CuratedLecturePack.CARDS.size}개)") }
                 OutlinedButton(onClick = { scope.launch { loadToday() } }) { Text("새로고침") }
             }
             else -> {
@@ -390,7 +399,7 @@ private fun ReviewCard(
             try {
                 val wavBytes = recordShortWavInMemory(
                     context = context,
-                    maxSeconds = 6,
+                    maxSeconds = 12,
                     shouldStop = { stopPronRequested },
                     onLevel = { pronLevel = it },
                 )
@@ -427,17 +436,26 @@ private fun ReviewCard(
     }
 
     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (pattern.frequency >= 2) {
-            Text(
-                "🔥 자주 쓰는 말 (×${pattern.frequency}) — 집중 연습",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.primary,
-            )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (pattern.trapCategory.isNotBlank()) {
+                Text(
+                    "🎯 ${pattern.trapCategory}",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            if (pattern.frequency >= 2) {
+                Text(
+                    "🔥 자주 쓰는 말 (×${pattern.frequency})",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
         }
-        Text("이 말을 영어로 해보세요", style = MaterialTheme.typography.labelLarge)
-        Text(example.ko.ifBlank { pattern.meaningKo }, style = MaterialTheme.typography.headlineSmall)
+        Text("이 상황을 영어로 2문장 이어 말해보세요", style = MaterialTheme.typography.labelLarge)
+        Text(example.ko.ifBlank { pattern.meaningKo }, style = MaterialTheme.typography.titleLarge)
         if (pattern.originKo.isNotBlank() && pattern.originKo != example.ko) {
-            Text("내 원래 발화: ${pattern.originKo}", style = MaterialTheme.typography.bodySmall)
+            Text("원래 맥락: ${pattern.originKo}", style = MaterialTheme.typography.bodySmall)
         }
         if (showHint) {
             Text("💡 패턴: ${pattern.template}", style = MaterialTheme.typography.titleMedium)
@@ -475,8 +493,8 @@ private fun ReviewCard(
                 OutlinedTextField(
                     value = typedAnswer,
                     onValueChange = { typedAnswer = it },
-                    placeholder = { Text("영어로 직접 입력하거나 수정…") },
-                    singleLine = true,
+                    placeholder = { Text("영어로 2문장 직접 입력하거나 수정…") },
+                    maxLines = 4,
                     modifier = Modifier.weight(1f),
                 )
                 Button(
@@ -511,9 +529,29 @@ private fun ReviewCard(
 
         if (revealed) {
             HorizontalDivider()
-            Text(example.en, style = MaterialTheme.typography.titleLarge)
-            Text(pattern.template, style = MaterialTheme.typography.titleMedium)
+            Text(example.en, style = MaterialTheme.typography.titleMedium)
+            Text("💡 핵심 패턴: ${pattern.template}", style = MaterialTheme.typography.titleSmall)
             Text(pattern.meaningKo, style = MaterialTheme.typography.bodyMedium)
+            if (pattern.commonMistakeEn.isNotBlank()) {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            "❌ 한국인이 흔히 하는 직역/오답",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        Text(pattern.commonMistakeEn, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+            if (pattern.lectureNoteKo.isNotBlank()) {
+                InfoCard("🎓 1분 핵심 강의\n${pattern.lectureNoteKo}")
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedButton(onClick = { speak(example.en) }) { Text("▶ 듣고 따라하기") }
                 if (recordingPron) {
@@ -533,7 +571,7 @@ private fun ReviewCard(
                 }
             }
             if (recordingPron) {
-                Text("🎙 영어로 또박또박 읽어보세요 (최대 6초 · 완료 버튼으로 즉시 분석)", style = MaterialTheme.typography.bodySmall)
+                Text("🎙 영어로 또박또박 읽어보세요 (최대 12초 · 완료 버튼으로 즉시 분석)", style = MaterialTheme.typography.bodySmall)
                 LinearProgressIndicator(progress = { pronLevel }, modifier = Modifier.fillMaxWidth())
             }
             val spoken = answer
@@ -607,29 +645,23 @@ private fun BlockBuilderMode(
         pickExampleForDifficulty(current.pattern, difficulty)
     }
 
-    // Easy: chunk pairs (3-4 easy blocks, 0 distractors, first chunk prefilled)
-    // Normal: single words + 1 distractor; Hard: single words + 3 distractors & no hint!
+    // Semantic meaning-chunk builder so 20-35 word 2-sentence storytelling trains English word order naturally!
     val targetBlocks = remember(example.en, difficulty) {
-        val words = tokenizeSentence(example.en)
-        if (difficulty == PracticeDifficulty.EASY && words.size >= 4) {
-            words.chunked(2).map { it.joinToString(" ") }
-        } else {
-            words
-        }
+        chunkIntoMeaningBlocks(example.en, difficulty)
     }
     val allChips = remember(current.pattern.id, example.en, puzzleEpoch, difficulty) {
         val distractorCount = when (difficulty) {
             PracticeDifficulty.EASY -> 0
             PracticeDifficulty.NORMAL -> 1
-            PracticeDifficulty.HARD -> 3
+            PracticeDifficulty.HARD -> 2
         }
         val distractors = if (distractorCount == 0) {
             emptyList()
         } else {
             cards
                 .filter { it.pattern.id != current.pattern.id }
-                .flatMap { tokenizeSentence(pickExampleForDifficulty(it.pattern, difficulty).en) }
-                .filter { w -> targetBlocks.none { it.equals(w, ignoreCase = true) } }
+                .flatMap { chunkIntoMeaningBlocks(pickExampleForDifficulty(it.pattern, difficulty).en, difficulty) }
+                .filter { chunk -> targetBlocks.none { it.equals(chunk, ignoreCase = true) } }
                 .distinct()
                 .shuffled()
                 .take(distractorCount)
@@ -662,17 +694,24 @@ private fun BlockBuilderMode(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("🧩 문장 조립 (${(index % cards.size) + 1}/${cards.size})", style = MaterialTheme.typography.labelLarge)
+            Text("🧩 의미 덩어리 조립 (${(index % cards.size) + 1}/${cards.size})", style = MaterialTheme.typography.labelLarge)
             Text(
                 when (difficulty) {
-                    PracticeDifficulty.EASY -> "쉬운 묶음 · 첫 조각 제공"
-                    PracticeDifficulty.NORMAL -> "함정 단어 1개 포함"
-                    PracticeDifficulty.HARD -> "함정 단어 3개 · 힌트 없음"
+                    PracticeDifficulty.EASY -> "큰 의미 덩어리 · 첫 조각 제공"
+                    PracticeDifficulty.NORMAL -> "자연 구절 · 함정 1개 포함"
+                    PracticeDifficulty.HARD -> "세밀 구절 · 함정 2개 · 힌트 없음"
                 },
                 style = MaterialTheme.typography.labelSmall,
             )
         }
-        Text(example.ko.ifBlank { current.pattern.meaningKo }, style = MaterialTheme.typography.headlineSmall)
+        if (current.pattern.trapCategory.isNotBlank()) {
+            Text(
+                "🎯 ${current.pattern.trapCategory}",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+        Text(example.ko.ifBlank { current.pattern.meaningKo }, style = MaterialTheme.typography.titleLarge)
         if (showHint) {
             Text("💡 패턴 힌트: ${current.pattern.template}", style = MaterialTheme.typography.bodySmall)
         } else if (difficulty == PracticeDifficulty.NORMAL) {
@@ -756,6 +795,9 @@ private fun BlockBuilderMode(
             }
             true -> {
                 InfoCard("🎉 완벽해요! \"${example.en}\"")
+                if (current.pattern.lectureNoteKo.isNotBlank()) {
+                    InfoCard("🎓 핵심 포인트: ${current.pattern.lectureNoteKo}")
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = { speak(example.en) }) { Text("▶ 다시 듣기") }
                     Button(onClick = {
@@ -766,6 +808,9 @@ private fun BlockBuilderMode(
             }
             false -> {
                 InfoCard("❌ 아깝네요! 정답: \"${example.en}\"")
+                if (current.pattern.lectureNoteKo.isNotBlank()) {
+                    InfoCard("🎓 핵심 포인트: ${current.pattern.lectureNoteKo}")
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = {
                         selectedIds = if (difficulty == PracticeDifficulty.EASY && targetBlocks.size >= 2) listOf(0) else emptyList()
@@ -943,7 +988,7 @@ private fun BlitzChallengeMode(
 
                 val q = question
                 if (q != null) {
-                    Text(q.promptKo, style = MaterialTheme.typography.headlineSmall)
+                    Text(q.promptKo, style = MaterialTheme.typography.titleMedium)
                     if (difficulty == PracticeDifficulty.EASY) {
                         Text("💡 힌트: ${q.hintTemplate}", style = MaterialTheme.typography.bodySmall)
                     }
@@ -951,7 +996,7 @@ private fun BlitzChallengeMode(
                         OutlinedButton(
                             modifier = Modifier.fillMaxWidth(),
                             enabled = !locked,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                             onClick = {
                                 locked = true
                                 val isRight = choice == q.correctEn
@@ -979,7 +1024,7 @@ private fun BlitzChallengeMode(
                                 }
                             },
                         ) {
-                            Text(choice, modifier = Modifier.fillMaxWidth())
+                            Text(choice, style = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth())
                         }
                     }
                 }
@@ -1006,11 +1051,13 @@ private fun AutoShadowingMode(
 
     val current = cards[index % cards.size]
     val example = remember(current.pattern.id, difficulty) { pickExampleForDifficulty(current.pattern, difficulty) }
+    val wordCount = remember(example.en) { tokenizeSentence(example.en).size }
     val thinkDelayMs = when (difficulty) {
-        PracticeDifficulty.EASY -> 3_500L
-        PracticeDifficulty.NORMAL -> 2_500L
-        PracticeDifficulty.HARD -> 1_800L
+        PracticeDifficulty.EASY -> if (wordCount >= 18) 4_800L else 3_500L
+        PracticeDifficulty.NORMAL -> if (wordCount >= 18) 3_600L else 2_500L
+        PracticeDifficulty.HARD -> if (wordCount >= 18) 2_600L else 1_800L
     }
+    val speakWaitMs = (wordCount * 380L).coerceIn(3_500L, 12_500L)
 
     LaunchedEffect(playing, index, repeatCount, difficulty) {
         if (!playing) {
@@ -1029,7 +1076,7 @@ private fun AutoShadowingMode(
                 "🔊 듣고 크게 따라 말하세요 (${r + 1}/${repeatCount})"
             }
             speak(example.en)
-            delay(3_200L)
+            delay(speakWaitMs)
         }
         DailyDeckManager.recordPractice(db, current.pattern.id)
         onAwardXp(5, true)
@@ -1049,8 +1096,15 @@ private fun AutoShadowingMode(
                 Text(example.ko.ifBlank { current.pattern.meaningKo }, style = MaterialTheme.typography.headlineSmall)
                 if (revealEn || !playing) {
                     HorizontalDivider()
-                    Text(example.en, style = MaterialTheme.typography.titleLarge)
-                    Text(current.pattern.template, style = MaterialTheme.typography.titleMedium)
+                    Text(example.en, style = MaterialTheme.typography.titleMedium)
+                    Text("💡 ${current.pattern.template}", style = MaterialTheme.typography.titleSmall)
+                    if (current.pattern.lectureNoteKo.isNotBlank()) {
+                        Text(
+                            "🎓 ${current.pattern.lectureNoteKo}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 } else {
                     Text("🔒 고급 자막 숨김 모드: 귀로 먼저 듣고 따라 해보세요!", style = MaterialTheme.typography.bodySmall)
                 }
@@ -1092,6 +1146,66 @@ private fun pickExampleForDifficulty(pattern: Pattern, difficulty: PracticeDiffi
         PracticeDifficulty.NORMAL -> candidates.random()
         PracticeDifficulty.HARD -> candidates.maxByOrNull { tokenizeSentence(it.en).size } ?: candidates.last()
     }
+}
+
+private val CHUNK_BREAK_WORDS = setOf(
+    "because", "but", "so", "and", "or", "which", "when", "while", "before", "after",
+    "since", "until", "if", "unless", "once", "though", "although", "even", "instead", "that",
+)
+
+/**
+ * Splits long 20-35 word 2-sentence storytelling passages into natural English meaning chunks
+ * (clauses/phrases) adapted by difficulty so BlockBuilder trains real English word order instead
+ * of forcing tedious 30-chip single-word tapping.
+ */
+private fun chunkIntoMeaningBlocks(sentence: String, difficulty: PracticeDifficulty): List<String> {
+    val rawTokens = sentence.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+    if (rawTokens.size <= 5) return rawTokens
+
+    val targetSize = when (difficulty) {
+        PracticeDifficulty.EASY -> 5
+        PracticeDifficulty.NORMAL -> 3
+        PracticeDifficulty.HARD -> 2
+    }
+    val maxSize = when (difficulty) {
+        PracticeDifficulty.EASY -> 7
+        PracticeDifficulty.NORMAL -> 5
+        PracticeDifficulty.HARD -> 3
+    }
+
+    val chunks = ArrayList<String>()
+    val buf = ArrayList<String>()
+
+    fun flush() {
+        if (buf.isNotEmpty()) {
+            chunks.add(buf.joinToString(" "))
+            buf.clear()
+        }
+    }
+
+    for (token in rawTokens) {
+        val cleanLower = token.lowercase().trimStart('"', '\'', '(').trimEnd('.', '!', '?', ',', ';', ':', '"', '\'', ')')
+        val isBreakStarter = cleanLower in CHUNK_BREAK_WORDS && buf.size >= 2
+        if (isBreakStarter && buf.size >= targetSize - 1) {
+            flush()
+        }
+        buf.add(token)
+        val endsClause = token.endsWith('.') || token.endsWith('!') || token.endsWith('?') ||
+            token.endsWith(',') || token.endsWith(';') || token.endsWith('—')
+        if (endsClause && buf.size >= 2) {
+            flush()
+        } else if (buf.size >= maxSize) {
+            flush()
+        }
+    }
+    flush()
+
+    // Merge any orphan 1-word trailing chunk into the previous chunk for cleaner UX.
+    if (chunks.size >= 2 && chunks.last().split(' ').size == 1) {
+        val tail = chunks.removeAt(chunks.lastIndex)
+        chunks[chunks.lastIndex] = "${chunks.last()} $tail"
+    }
+    return chunks
 }
 
 private fun tokenizeSentence(sentence: String): List<String> =

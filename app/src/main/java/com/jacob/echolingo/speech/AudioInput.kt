@@ -276,7 +276,8 @@ suspend fun streamSpeechSegments(
     openRecord: () -> AudioRecord,
     engine: SpeechEngine,
     vadThreshold: Float = 0.42f,
-    minSilenceDuration: Float = 0.60f,
+    minSilenceDuration: Float = 0.95f,
+    maxSpeechDuration: Float = 22f,
     useNoiseSuppressor: Boolean = false,
     isPaused: () -> Boolean = { false },
     onHardwareHeld: (Boolean) -> Unit = {},
@@ -284,7 +285,11 @@ suspend fun streamSpeechSegments(
     onRms: (Float) -> Unit = {},
     onSegment: suspend (FloatArray) -> Unit,
 ) = withContext(Dispatchers.IO) {
-    val vad = engine.newVad(threshold = vadThreshold, minSilenceDuration = minSilenceDuration)
+    val vad = engine.newVad(
+        threshold = vadThreshold,
+        minSilenceDuration = minSilenceDuration,
+        maxSpeechDuration = maxSpeechDuration,
+    )
     var record: AudioRecord? = null
     var noiseSuppressor: NoiseSuppressor? = null
     val readBuf = ShortArray(VAD_WINDOW_SIZE * 2)

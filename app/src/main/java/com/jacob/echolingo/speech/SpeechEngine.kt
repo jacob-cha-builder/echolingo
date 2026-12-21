@@ -143,6 +143,7 @@ class SpeechEngine private constructor(private val context: Context) {
     fun newVad(
         threshold: Float = 0.45f,
         minSilenceDuration: Float = 0.60f,
+        maxSpeechDuration: Float = 22f,
     ): Vad {
         check(!closed) { "SpeechEngine has been closed" }
         return Vad(
@@ -153,7 +154,7 @@ class SpeechEngine private constructor(private val context: Context) {
                     minSilenceDuration = minSilenceDuration,
                     minSpeechDuration = 0.30f,
                     windowSize = VAD_WINDOW_SIZE,
-                    maxSpeechDuration = 12f,
+                    maxSpeechDuration = maxSpeechDuration,
                 ),
                 sampleRate = SAMPLE_RATE,
                 numThreads = 1,

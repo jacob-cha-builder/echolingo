@@ -76,10 +76,13 @@ object DiagnosticExporter {
             patArray.put(
                 JSONObject()
                     .put("id", p.id)
+                    .put("trapCategory", p.trapCategory)
                     .put("template", p.template)
                     .put("meaningKo", p.meaningKo)
                     .put("originKo", p.originKo)
                     .put("originEn", p.originEn)
+                    .put("commonMistakeEn", p.commonMistakeEn)
+                    .put("lectureNoteKo", p.lectureNoteKo)
                     .put("frequency", p.frequency)
                     .put("examples", exArr),
             )

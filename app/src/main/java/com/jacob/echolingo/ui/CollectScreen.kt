@@ -55,6 +55,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -73,12 +74,15 @@ import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import com.jacob.echolingo.capture.CaptureService
 import com.jacob.echolingo.data.AppDatabase
+import com.jacob.echolingo.data.CuratedLecturePack
 import com.jacob.echolingo.data.DailyDeckManager
 import com.jacob.echolingo.data.DenoiserMode
 import com.jacob.echolingo.data.MicSourcePreset
 import com.jacob.echolingo.data.Settings
 import com.jacob.echolingo.data.Source
 import com.jacob.echolingo.data.Utterance
+import com.jacob.echolingo.data.UtteranceFilter
+import com.jacob.echolingo.llm.Coach
 import com.jacob.echolingo.llm.LocalLlmEngine
 import com.jacob.echolingo.llm.LocalLlmModels
 import com.jacob.echolingo.llm.LocalLlmPreset
@@ -90,6 +94,7 @@ import com.jacob.echolingo.update.DiagnosticExporter
 import com.jacob.echolingo.update.PatchNotes
 import com.jacob.echolingo.work.PatternWorker
 import com.jacob.echolingo.work.StudyNotifications
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZoneId
@@ -99,7 +104,7 @@ private val TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("MM/
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun CollectScreen(db: AppDatabase, settings: Settings) {
+fun CollectScreen(db: AppDatabase, settings: Settings, coach: Coach) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val running by CaptureService.running.collectAsStateWithLifecycle()
@@ -184,6 +189,11 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
     val versionName = remember { AppUpdater.currentVersion(context) }
     var showPatchNotes by remember { mutableStateOf(false) }
     var showClearUtterancesDialog by remember { mutableStateOf(false) }
+    var showLectureImportDialog by remember { mutableStateOf(false) }
+    var lectureScriptInput by remember { mutableStateOf("") }
+    var lectureImportBusy by remember { mutableStateOf(false) }
+    var lectureImportDone by remember { mutableIntStateOf(0) }
+    var lectureImportTotal by remember { mutableIntStateOf(0) }
     var quickKoInput by remember { mutableStateOf("") }
     var editingUtterance by remember { mutableStateOf<Utterance?>(null) }
     var editingText by remember { mutableStateOf("") }
@@ -295,6 +305,122 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
             onDismiss = {
                 if (versionName.isNotBlank()) settings.lastSeenVersion = versionName
                 showPatchNotes = false
+            },
+        )
+    }
+
+    if (showLectureImportDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!lectureImportBusy) showLectureImportDialog = false },
+            title = { Text("🎓 강의 노트·대본 붙여넣기") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "유튜브 영어 강의 대본이나 정리해둔 회화 노트를 붙여넣으세요. 한국인이 헷갈리는 핵심 포인트를 2문장 스토리텔링(20~35단어) 미니 강의 카드로 자동 변환합니다.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedTextField(
+                        value = lectureScriptInput,
+                        onValueChange = { if (it.length <= 4000) lectureScriptInput = it },
+                        placeholder = { Text("예: 한국 사람들이 until이랑 by를 많이 헷갈리는데 마감 기한은 무조건 by를 써야 해요…") },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 140.dp, max = 240.dp),
+                        maxLines = 10,
+                        enabled = !lectureImportBusy,
+                    )
+                    if (lectureImportBusy) {
+                        Text(
+                            "강의 블록 분석 중 ($lectureImportDone/$lectureImportTotal)… ${llmBusyStatus.orEmpty()}",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                        if (lectureImportTotal > 0) {
+                            LinearProgressIndicator(
+                                progress = { lectureImportDone.toFloat() / lectureImportTotal },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                    } else {
+                        OutlinedButton(
+                            enabled = lectureScriptInput.trim().length >= 12,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                val blocks = UtteranceFilter.splitLectureScript(lectureScriptInput)
+                                lectureScriptInput = ""
+                                showLectureImportDialog = false
+                                scope.launch {
+                                    val now = System.currentTimeMillis()
+                                    blocks.forEachIndexed { idx, block ->
+                                        db.utterances().insert(
+                                            Utterance(
+                                                text = block,
+                                                source = Source.LECTURE,
+                                                lang = "ko",
+                                                createdAt = now + idx,
+                                            ),
+                                        )
+                                    }
+                                    message = "🎓 강의 노트 ${blocks.size}개 문맥을 대기열에 넣었어요. '지금 패턴 만들기'로 한 번에 카드화할 수 있어요."
+                                }
+                            },
+                        ) { Text("📥 대기열에만 넣어두기 (나중에 일괄 생성)") }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !lectureImportBusy && localLlmReady && lectureScriptInput.trim().length >= 12,
+                    onClick = {
+                        val blocks = UtteranceFilter.splitLectureScript(lectureScriptInput)
+                        if (blocks.isEmpty()) return@Button
+                        scope.launch {
+                            lectureImportBusy = true
+                            lectureImportTotal = blocks.size
+                            lectureImportDone = 0
+                            var added = 0
+                            var boosted = 0
+                            try {
+                                for (block in blocks) {
+                                    val existing = db.patterns().allOnce()
+                                    val outcome = coach.extractPatternFromLectureBlock(block, existing)
+                                    if (outcome.newPatterns.isNotEmpty()) {
+                                        added += db.patterns().insertAll(outcome.newPatterns).count { it != -1L }
+                                    }
+                                    val now = System.currentTimeMillis()
+                                    for (pid in outcome.boostedPatternIds) {
+                                        db.patterns().boostFrequency(pid, 2, now)
+                                        boosted++
+                                    }
+                                    lectureImportDone++
+                                }
+                                if (added > 0) {
+                                    DailyDeckManager.loadOrCreateToday(db)
+                                }
+                                lectureScriptInput = ""
+                                showLectureImportDialog = false
+                                message = "🎓 강의 노트 분석 완료: 새 스토리텔링 카드 ${added}개 생성" +
+                                    if (boosted > 0) " · 기존 패턴 ${boosted}개 강화" else ""
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                message = "강의 노트 분석 오류: ${e.message ?: e.toString()}"
+                            } finally {
+                                lectureImportBusy = false
+                                LocalLlmEngine.unload()
+                            }
+                        }
+                    },
+                ) {
+                    Text(if (lectureImportBusy) "생성 중…" else "✨ 바로 강의 카드 만들기")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !lectureImportBusy,
+                    onClick = { showLectureImportDialog = false },
+                ) { Text("닫기") }
             },
         )
     }
@@ -538,7 +664,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             ToggleRow(
                                 title = "📺 폰 소리 수집",
-                                subtitle = "유튜브·영상·미디어 등 (켤 때 화면 캡처 동의)",
+                                subtitle = "유튜브 영어 강의·팟캐스트·영상 (긴 문맥 자동 이어붙이기)",
                                 checked = mediaActive,
                                 enabled = (mediaReady || mediaActive) && !enrollState.inProgress,
                             ) { on ->
@@ -611,22 +737,25 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
             item { InfoCard(banner) }
         }
 
-        // 2. Patternization control + rich loading progress (kept high for quick daily access!)
+        // 2. Patternization control + Lecture Script Import + Curated Pack
         item {
             HorizontalDivider()
             OutlinedCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("오늘의 영어 패턴 만들기", style = MaterialTheme.typography.titleMedium)
+                    Text("긴 문장 영어 강의 카드 만들기", style = MaterialTheme.typography.titleMedium)
                     val autoRefineBadge = if (localChargingOnly) {
                         "🔋 충전 중일 때만 30분마다 자동 정리"
                     } else {
                         "⚡ 배터리 사용 중에도 30분마다 자동 정리"
                     }
                     Text(
-                        "대기 문장 ${pending}개 · $autoRefineBadge · 자주 쓰는 표현 우선",
+                        "대기 문맥 ${pending}개 · $autoRefineBadge · 20~35단어 2문장 스토리텔링 + 한국인 함정 강의",
                         style = MaterialTheme.typography.bodySmall,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         Button(
                             enabled = !patternRunning && pending > 0 && localLlmReady,
                             onClick = {
@@ -646,6 +775,26 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                 Text("지금 패턴 만들기")
                             }
                         }
+                        OutlinedButton(
+                            enabled = !patternRunning && !lectureImportBusy,
+                            onClick = {
+                                message = null
+                                showLectureImportDialog = true
+                            },
+                        ) { Text("📝 강의 노트 붙여넣기") }
+                        OutlinedButton(
+                            enabled = !patternRunning,
+                            onClick = {
+                                scope.launch {
+                                    val added = CuratedLecturePack.installIntoDb(db)
+                                    message = if (added > 0) {
+                                        "🎓 한국인 헷갈림 필수 강의 팩 ${added}개를 불러왔어요! 복습 탭에서 바로 연습해 보세요."
+                                    } else {
+                                        "🎓 필수 강의 팩 16개가 이미 모두 들어 있어요."
+                                    }
+                                }
+                            },
+                        ) { Text("🎓 필수 강의 팩 (${CuratedLecturePack.CARDS.size}개)") }
                         OutlinedButton(
                             enabled = !patternRunning && pending > 0,
                             onClick = {
@@ -795,6 +944,7 @@ fun CollectScreen(db: AppDatabase, settings: Settings) {
                                         },
                                 ) {
                                     val tag = when (u.source) {
+                                        Source.LECTURE -> "🎓"
                                         Source.ME -> "🙋"
                                         Source.OTHER -> "👥"
                                         else -> "📺"

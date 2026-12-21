@@ -24,6 +24,7 @@ object Source {
     const val ME = "me"
     const val OTHER = "other"
     const val MEDIA = "media"
+    const val LECTURE = "lecture"
 }
 
 /** One transcribed speech segment. The audio itself is never stored. */
@@ -68,6 +69,12 @@ data class Pattern(
     val lapses: Int = 0,
     /** How many times the user repeated this expression (higher = focus more!). */
     val frequency: Int = 1,
+    /** Common Konglish / literal Korean-to-English mistake learners frequently make. */
+    val commonMistakeEn: String = "",
+    /** 1-minute Korean mini-lecture note explaining why Koreans get tripped up and the native principle. */
+    val lectureNoteKo: String = "",
+    /** Trap category tag (e.g., 직역 함정, 어순 전환, 시제·조동사, 전치사·동사, 긴 문장 연결). */
+    val trapCategory: String = "",
 )
 
 /** Pre-cached daily 10-pattern practice deck so Study/Review loads in 0ms and can be drilled repeatedly. */
@@ -141,7 +148,7 @@ interface UtteranceDao {
         SELECT * FROM utterances
         WHERE processed = 0 AND attempts < 3
           AND (:includeMedia = 1 OR source != 'media')
-        ORDER BY CASE WHEN source = 'me' THEN 0 WHEN source = 'other' THEN 1 ELSE 2 END, createdAt ASC
+        ORDER BY CASE WHEN source = 'lecture' THEN 0 WHEN source = 'me' THEN 1 WHEN source = 'other' THEN 2 ELSE 3 END, createdAt ASC
         LIMIT :limit
         """,
     )
@@ -351,7 +358,7 @@ object DailyDeckManager {
 
 @Database(
     entities = [Utterance::class, Pattern::class, DailyDeckEntry::class, DailyTopic::class],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -406,13 +413,21 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE patterns ADD COLUMN commonMistakeEn TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE patterns ADD COLUMN lectureNoteKo TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE patterns ADD COLUMN trapCategory TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun get(context: Context): AppDatabase = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(
                 context.applicationContext,
                 AppDatabase::class.java,
                 "echolingo.db",
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .build()
                 .also { instance = it }
         }

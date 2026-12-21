@@ -4,9 +4,9 @@ Apply these rules before making any change or cutting any release in `/Users/jac
 
 ## 0. New Session Starting Docs (Read First!)
 Before making edits in a fresh conversation, consult these workspace docs in order:
-1. [`CONTEXT.md`](../../CONTEXT.md) — Current version (`v0.7.2`), local toolchain paths, decisions, and active next backlog.
+1. [`CONTEXT.md`](../../CONTEXT.md) — Current version (`v0.8.0`), local toolchain paths, decisions, and active next backlog.
 2. [`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md) — Full audio/STT/3-stage-LLM/DB/`ELPATCH1` architecture and file map.
-3. [`CHANGELOG.md`](../../CHANGELOG.md) — Complete version history (`v0.2.5` → `v0.7.2`).
+3. [`CHANGELOG.md`](../../CHANGELOG.md) — Complete version history (`v0.2.5` → `v0.8.0`).
 
 ## 1. Audio & Hardware Safety (No Guesswork Defaults)
 - **NEVER change hardware audio capture defaults without device measurement**:

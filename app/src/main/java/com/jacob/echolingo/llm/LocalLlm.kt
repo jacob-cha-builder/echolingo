@@ -181,8 +181,8 @@ object LocalLlmModels {
 }
 
 object LocalLlmEngine {
-    // 1536 tokens cuts KV-cache RAM ~30% vs 2048 while comfortably fitting single-utterance prompts + outputs.
-    private const val MAX_NUM_TOKENS = 1536
+    // 2048 tokens safely fits multi-sentence Korean lecture contexts + 2-sentence storytelling mini-lecture JSON.
+    private const val MAX_NUM_TOKENS = 2048
     private const val IDLE_UNLOAD_MS = 90_000L
     private const val MIN_AVAIL_MEM_BYTES = 1_100L * 1024L * 1024L
 

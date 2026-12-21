@@ -28,9 +28,9 @@ enum class DenoiserMode(val id: String, val label: String, val sizeHint: String,
 }
 
 enum class PracticeDifficulty(val id: String, val label: String, val hint: String) {
-    EASY("easy", "🌱 입문", "쉬운 묶음 조각·힌트 자동 표시·여유 시간"),
-    NORMAL("normal", "🌿 중급", "단어 조각·함정 1개·표준 60초"),
-    HARD("hard", "🔥 고급", "긴 문장 우선·함정 3개·힌트 숨김·45초 1.5배"),
+    EASY("easy", "🌱 입문", "큰 의미 덩어리 조립·첫 조각/힌트 제공·여유 시간"),
+    NORMAL("normal", "🌿 중급", "자연스러운 의미 구절 조립·함정 1개·표준 60초"),
+    HARD("hard", "🔥 고급", "긴 2문장 우선·세밀한 구절 조립·함정 2개·힌트 숨김"),
     ;
 
     companion object {
